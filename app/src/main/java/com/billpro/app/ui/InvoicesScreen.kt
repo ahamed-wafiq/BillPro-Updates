@@ -61,13 +61,14 @@ fun InvoicesScreen(
     var selectedStatus by remember { mutableStateOf("ALL") } // ALL, PAID, PARTIAL, UNPAID, CANCELLED
 
     var isCreateDialogOpen by remember { mutableStateOf(false) }
+    var invoiceToEdit by remember { mutableStateOf<InvoiceEntity?>(null) }
     LaunchedEffect(initialOpenCreate) {
         if (initialOpenCreate) {
             isCreateDialogOpen = true
         }
     }
-    LaunchedEffect(isCreateDialogOpen) {
-        onCreatingBillChange(isCreateDialogOpen)
+    LaunchedEffect(isCreateDialogOpen, invoiceToEdit) {
+        onCreatingBillChange(isCreateDialogOpen || invoiceToEdit != null)
     }
     var selectedInvoiceForDetail by remember { mutableStateOf<InvoiceEntity?>(null) }
     var invoiceToCancel by remember { mutableStateOf<InvoiceEntity?>(null) }
@@ -89,19 +90,30 @@ fun InvoicesScreen(
     val customers by dao.observeCustomers(businessId).collectAsState(initial = emptyList())
     val customerMap = remember(customers) { customers.associateBy { it.id } }
 
-    if (isCreateDialogOpen) {
-        BackHandler { isCreateDialogOpen = false }
+    if (isCreateDialogOpen || invoiceToEdit != null) {
+        val wasEditing = invoiceToEdit != null
+        BackHandler {
+            isCreateDialogOpen = false
+            invoiceToEdit = null
+        }
         CreateInvoiceView(
             dao = dao,
             businessId = businessId,
             customers = customers,
-            onDismiss = { isCreateDialogOpen = false },
+            editingInvoice = invoiceToEdit,
+            onDismiss = {
+                isCreateDialogOpen = false
+                invoiceToEdit = null
+            },
             onInvoiceCreated = { invoiceId ->
                 isCreateDialogOpen = false
+                invoiceToEdit = null
                 coroutineScope.launch {
                     val created = dao.getInvoiceById(invoiceId, businessId)
                     selectedInvoiceForDetail = created
-                    snackbarHostState.showSnackbar("Invoice generated successfully")
+                    snackbarHostState.showSnackbar(
+                        if (wasEditing) "Invoice updated successfully" else "Invoice generated successfully"
+                    )
                 }
             }
         )
@@ -307,6 +319,10 @@ fun InvoicesScreen(
             onRecordPayment = {
                 invoiceForPayment = invoice
                 selectedInvoiceForDetail = null
+            },
+            onEditInvoice = { inv ->
+                selectedInvoiceForDetail = null
+                invoiceToEdit = inv
             },
             onCancelInvoice = {
                 invoiceToCancel = invoice
@@ -608,41 +624,72 @@ private fun CreateInvoiceView(
     dao: BillProDao,
     businessId: String = "default_biz",
     customers: List<CustomerEntity>,
+    editingInvoice: InvoiceEntity? = null,
     onDismiss: () -> Unit,
     onInvoiceCreated: (Long) -> Unit
 ) {
+    val isEditing = editingInvoice != null
     val coroutineScope = rememberCoroutineScope()
     val availableProducts by dao.observeProducts(businessId).collectAsState(initial = emptyList())
 
-    var billDateOption by remember { mutableStateOf("TODAY") } // "TODAY" or "YESTERDAY"
+    var billDateOption by remember(editingInvoice?.id) {
+        mutableStateOf(if (editingInvoice != null) "ORIGINAL" else "TODAY")
+    }
 
-    val autoInvoiceNo = remember(billDateOption) {
-        val cal = Calendar.getInstance()
-        if (billDateOption == "YESTERDAY") {
-            cal.add(Calendar.DAY_OF_YEAR, -1)
+    val autoInvoiceNo = remember(billDateOption, editingInvoice?.id) {
+        if (editingInvoice != null) {
+            editingInvoice.invoiceNumber
+        } else {
+            val cal = Calendar.getInstance()
+            if (billDateOption == "YESTERDAY") {
+                cal.add(Calendar.DAY_OF_YEAR, -1)
+            }
+            val sdf = SimpleDateFormat("yyyyMMdd-HHmm", Locale.getDefault())
+            "INV-${sdf.format(cal.time)}"
         }
-        val sdf = SimpleDateFormat("yyyyMMdd-HHmm", Locale.getDefault())
-        "INV-${sdf.format(cal.time)}"
     }
 
-    var invoiceNumber by remember { mutableStateOf(autoInvoiceNo) }
-    LaunchedEffect(autoInvoiceNo) {
-        invoiceNumber = autoInvoiceNo
+    var invoiceNumber by remember(editingInvoice?.id) {
+        mutableStateOf(editingInvoice?.invoiceNumber ?: autoInvoiceNo)
     }
-    var selectedCustomerId by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(autoInvoiceNo) {
+        if (editingInvoice == null) {
+            invoiceNumber = autoInvoiceNo
+        }
+    }
+    var selectedCustomerId by remember(editingInvoice?.id) { mutableStateOf(editingInvoice?.customerId) }
+    var hasUserChangedCustomerInEdit by remember(editingInvoice?.id) { mutableStateOf(false) }
     var customerSearchQuery by remember { mutableStateOf("") }
     var productSearchQuery by remember { mutableStateOf("") }
     var isBrowseCatalogOpen by remember { mutableStateOf(false) }
 
-    var discountText by remember { mutableStateOf("0") }
+    var discountText by remember(editingInvoice?.id) {
+        val initialDiscount = editingInvoice?.discountPaise ?: 0L
+        mutableStateOf(
+            if (initialDiscount > 0L) {
+                if (initialDiscount % 100 == 0L) (initialDiscount / 100).toString()
+                else String.format(Locale.ENGLISH, "%.2f", initialDiscount / 100.0)
+            } else "0"
+        )
+    }
     var paymentMode by remember { mutableStateOf("Cash") }
-    var notes by remember { mutableStateOf("") }
+    var notes by remember(editingInvoice?.id) { mutableStateOf(editingInvoice?.notes ?: "") }
 
     // Previous Balance states: auto-calculated from customer account + manual user entry/override
-    var includePreviousBalance by remember { mutableStateOf(false) }
+    var includePreviousBalance by remember(editingInvoice?.id) {
+        mutableStateOf((editingInvoice?.previousBalancePaise ?: 0L) > 0L)
+    }
     var customerPastBalancePaise by remember { mutableStateOf(0L) }
-    var manualPreviousBalanceText by remember { mutableStateOf("0") }
-    var isManualBalanceOverridden by remember { mutableStateOf(false) }
+    var manualPreviousBalanceText by remember(editingInvoice?.id) {
+        val initialPrev = editingInvoice?.previousBalancePaise ?: 0L
+        mutableStateOf(
+            if (initialPrev > 0L) {
+                if (initialPrev % 100 == 0L) (initialPrev / 100).toString()
+                else String.format(Locale.ENGLISH, "%.2f", initialPrev / 100.0)
+            } else "0"
+        )
+    }
+    var isManualBalanceOverridden by remember(editingInvoice?.id) { mutableStateOf(false) }
 
     val selectedCustomer = remember(selectedCustomerId, customers) {
         selectedCustomerId?.let { id -> customers.firstOrNull { it.id == id } }
@@ -651,26 +698,50 @@ private fun CreateInvoiceView(
     LaunchedEffect(selectedCustomerId) {
         val cid = selectedCustomerId
         if (cid != null) {
-            val unpaid = dao.getCustomerUnpaidInvoiceBalance(cid, businessId)
+            val unpaid = dao.getCustomerUnpaidInvoiceBalance(cid, businessId, editingInvoice?.id ?: 0L)
             val cust = customers.firstOrNull { it.id == cid }
             val opening = cust?.openingBalancePaise ?: 0L
             val pastDue = (opening + unpaid).coerceAtLeast(0L)
             customerPastBalancePaise = pastDue
-            includePreviousBalance = pastDue > 0
-            manualPreviousBalanceText = if (pastDue > 0) {
-                if (pastDue % 100 == 0L) (pastDue / 100).toString()
-                else String.format(Locale.ENGLISH, "%.2f", pastDue / 100.0)
-            } else "0"
-            isManualBalanceOverridden = false
+            if (!isEditing || hasUserChangedCustomerInEdit) {
+                includePreviousBalance = pastDue > 0
+                manualPreviousBalanceText = if (pastDue > 0) {
+                    if (pastDue % 100 == 0L) (pastDue / 100).toString()
+                    else String.format(Locale.ENGLISH, "%.2f", pastDue / 100.0)
+                } else "0"
+                isManualBalanceOverridden = false
+            }
         } else {
             customerPastBalancePaise = 0L
-            includePreviousBalance = false
-            manualPreviousBalanceText = "0"
-            isManualBalanceOverridden = false
+            if (!isEditing || hasUserChangedCustomerInEdit) {
+                includePreviousBalance = false
+                manualPreviousBalanceText = "0"
+                isManualBalanceOverridden = false
+            }
         }
     }
 
-    val lineItems = remember { mutableStateListOf<DraftLineItem>() }
+    val lineItems = remember(editingInvoice?.id) { mutableStateListOf<DraftLineItem>() }
+    var isEditLinesLoaded by remember(editingInvoice?.id) { mutableStateOf(editingInvoice == null) }
+    LaunchedEffect(editingInvoice?.id, availableProducts) {
+        if (editingInvoice != null && !isEditLinesLoaded) {
+            val existingLines = dao.getInvoiceLines(editingInvoice.id, businessId)
+            lineItems.clear()
+            existingLines.forEach { line ->
+                val matchedProd = line.productId?.let { pid -> availableProducts.firstOrNull { it.id == pid } }
+                lineItems.add(
+                    DraftLineItem(
+                        product = matchedProd,
+                        description = line.description,
+                        quantity = line.quantity,
+                        unitPricePaise = line.unitPricePaise,
+                        unit = line.unit.ifBlank { "pcs" }
+                    )
+                )
+            }
+            isEditLinesLoaded = true
+        }
+    }
 
     // Filter customers based on search query
     val filteredCustomers = remember(customers, customerSearchQuery) {
@@ -720,9 +791,16 @@ private fun CreateInvoiceView(
         (subtotalPaise - discountPaise + appliedPreviousBalancePaise).coerceAtLeast(0)
     }
 
-    var paidAmountText by remember { mutableStateOf("") }
+    var paidAmountText by remember(editingInvoice?.id) {
+        mutableStateOf(
+            if (editingInvoice != null) String.format(Locale.ENGLISH, "%.2f", editingInvoice.paidPaise / 100.0)
+            else ""
+        )
+    }
     LaunchedEffect(totalAmountPaise) {
-        paidAmountText = String.format(Locale.ENGLISH, "%.2f", totalAmountPaise / 100.0)
+        if (!isEditing) {
+            paidAmountText = String.format(Locale.ENGLISH, "%.2f", totalAmountPaise / 100.0)
+        }
     }
 
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -768,7 +846,7 @@ private fun CreateInvoiceView(
                                 }
 
                                 Text(
-                                    text = "Create New Bill",
+                                    text = if (isEditing) "Edit Bill" else "Create New Bill",
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = BillProTheme.colors.primaryText
@@ -845,36 +923,52 @@ private fun CreateInvoiceView(
                                         else -> "UNPAID"
                                     }
 
-                                    val billCreatedAtEpochMs = if (billDateOption == "YESTERDAY") {
-                                        val cal = Calendar.getInstance()
-                                        cal.add(Calendar.DAY_OF_YEAR, -1)
-                                        cal.timeInMillis
-                                    } else {
-                                        System.currentTimeMillis()
+                                    val billCreatedAtEpochMs = when (billDateOption) {
+                                        "ORIGINAL" -> editingInvoice?.createdAtEpochMs ?: System.currentTimeMillis()
+                                        "YESTERDAY" -> {
+                                            val cal = Calendar.getInstance()
+                                            cal.add(Calendar.DAY_OF_YEAR, -1)
+                                            cal.timeInMillis
+                                        }
+                                        else -> System.currentTimeMillis()
                                     }
 
-                                    val invoice = InvoiceEntity(
-                                        businessId = businessId,
-                                        invoiceNumber = invoiceNumber.trim(),
-                                        customerId = selectedCustomerId,
-                                        createdAtEpochMs = billCreatedAtEpochMs,
-                                        placeOfSupplyStateCode = "",
-                                        isInterState = false,
-                                        subtotalPaise = subtotalPaise,
-                                        cgstPaise = 0L,
-                                        sgstPaise = 0L,
-                                        igstPaise = 0L,
-                                        discountPaise = discountPaise,
-                                        previousBalancePaise = appliedPreviousBalancePaise,
-                                        totalPaise = totalAmountPaise,
-                                        paidPaise = paidPaise,
-                                        status = status,
-                                        notes = notes.trim()
-                                    )
+                                    val invoice = if (isEditing) {
+                                        editingInvoice!!.copy(
+                                            customerId = selectedCustomerId,
+                                            createdAtEpochMs = billCreatedAtEpochMs,
+                                            subtotalPaise = subtotalPaise,
+                                            discountPaise = discountPaise,
+                                            previousBalancePaise = appliedPreviousBalancePaise,
+                                            totalPaise = totalAmountPaise,
+                                            paidPaise = paidPaise,
+                                            status = status,
+                                            notes = notes.trim()
+                                        )
+                                    } else {
+                                        InvoiceEntity(
+                                            businessId = businessId,
+                                            invoiceNumber = invoiceNumber.trim(),
+                                            customerId = selectedCustomerId,
+                                            createdAtEpochMs = billCreatedAtEpochMs,
+                                            placeOfSupplyStateCode = "",
+                                            isInterState = false,
+                                            subtotalPaise = subtotalPaise,
+                                            cgstPaise = 0L,
+                                            sgstPaise = 0L,
+                                            igstPaise = 0L,
+                                            discountPaise = discountPaise,
+                                            previousBalancePaise = appliedPreviousBalancePaise,
+                                            totalPaise = totalAmountPaise,
+                                            paidPaise = paidPaise,
+                                            status = status,
+                                            notes = notes.trim()
+                                        )
+                                    }
 
                                     val dbLines = lineItems.map { item ->
                                         InvoiceLineEntity(
-                                            invoiceId = 0L,
+                                            invoiceId = editingInvoice?.id ?: 0L,
                                             businessId = businessId,
                                             productId = item.product?.id,
                                             description = item.description,
@@ -889,13 +983,21 @@ private fun CreateInvoiceView(
                                     }
 
                                     coroutineScope.launch {
-                                        val newInvoiceId = dao.createInvoiceWithLines(
-                                            invoice = invoice,
-                                            lines = dbLines,
-                                            decrementStock = true,
-                                            recordCashbook = true
-                                        )
-                                        onInvoiceCreated(newInvoiceId)
+                                        if (isEditing) {
+                                            dao.updateInvoiceWithLines(
+                                                invoice = invoice,
+                                                lines = dbLines
+                                            )
+                                            onInvoiceCreated(invoice.id)
+                                        } else {
+                                            val newInvoiceId = dao.createInvoiceWithLines(
+                                                invoice = invoice,
+                                                lines = dbLines,
+                                                decrementStock = true,
+                                                recordCashbook = true
+                                            )
+                                            onInvoiceCreated(newInvoiceId)
+                                        }
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(
@@ -909,7 +1011,11 @@ private fun CreateInvoiceView(
                             ) {
                                 Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Generate Bill & Save", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text(
+                                    text = if (isEditing) "Update Bill & Save" else "Generate Bill & Save",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
                             }
                         }
                     }
@@ -972,10 +1078,14 @@ private fun CreateInvoiceView(
                                         color = BillProTheme.colors.secondaryText,
                                         letterSpacing = 1.sp
                                     )
-                                    val formattedDate = remember(billDateOption) {
-                                        val cal = Calendar.getInstance()
-                                        if (billDateOption == "YESTERDAY") cal.add(Calendar.DAY_OF_YEAR, -1)
-                                        SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(cal.time)
+                                    val formattedDate = remember(billDateOption, editingInvoice?.createdAtEpochMs) {
+                                        if (billDateOption == "ORIGINAL" && editingInvoice != null) {
+                                            SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(editingInvoice.createdAtEpochMs))
+                                        } else {
+                                            val cal = Calendar.getInstance()
+                                            if (billDateOption == "YESTERDAY") cal.add(Calendar.DAY_OF_YEAR, -1)
+                                            SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(cal.time)
+                                        }
                                     }
                                     Text(
                                         text = formattedDate,
@@ -985,7 +1095,20 @@ private fun CreateInvoiceView(
                                     )
                                 }
 
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (isEditing) {
+                                        FilterChip(
+                                            selected = billDateOption == "ORIGINAL",
+                                            onClick = { billDateOption = "ORIGINAL" },
+                                            label = { Text("Original", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = BillProTheme.colors.primaryYellow,
+                                                selectedLabelColor = Color(0xFF191919),
+                                                containerColor = Color(0xFFF7F6F2),
+                                                labelColor = Color(0xFF555555)
+                                            )
+                                        )
+                                    }
                                     FilterChip(
                                         selected = billDateOption == "TODAY",
                                         onClick = { billDateOption = "TODAY" },
@@ -1089,7 +1212,10 @@ private fun CreateInvoiceView(
                                                 }
                                             }
 
-                                            TextButton(onClick = { selectedCustomerId = null }) {
+                                            TextButton(onClick = {
+                                                hasUserChangedCustomerInEdit = true
+                                                selectedCustomerId = null
+                                            }) {
                                                 Text("Change", color = Color(0xFF191919), fontWeight = FontWeight.Bold, fontSize = 12.sp)
                                             }
                                         }
@@ -1121,7 +1247,10 @@ private fun CreateInvoiceView(
                                         item {
                                             FilterChip(
                                                 selected = selectedCustomerId == null,
-                                                onClick = { selectedCustomerId = null },
+                                                onClick = {
+                                                    hasUserChangedCustomerInEdit = true
+                                                    selectedCustomerId = null
+                                                },
                                                 label = { Text("Walk-in / Cash", fontWeight = FontWeight.SemiBold) },
                                                 leadingIcon = { Icon(Icons.Default.PersonOutline, contentDescription = null, modifier = Modifier.size(16.dp)) }
                                             )
@@ -1131,6 +1260,7 @@ private fun CreateInvoiceView(
                                             FilterChip(
                                                 selected = selectedCustomerId == cust.id,
                                                 onClick = {
+                                                    hasUserChangedCustomerInEdit = true
                                                     selectedCustomerId = cust.id
                                                     customerSearchQuery = ""
                                                 },
@@ -1792,6 +1922,7 @@ private fun InvoiceDetailDialog(
     onDismiss: () -> Unit,
     onPrintReceipt: (InvoiceEntity) -> Unit = {},
     onRecordPayment: () -> Unit,
+    onEditInvoice: (InvoiceEntity) -> Unit = {},
     onCancelInvoice: () -> Unit
 ) {
     val context = LocalContext.current
@@ -2040,6 +2171,19 @@ private fun InvoiceDetailDialog(
                 }
 
                 if (invoice.status != "CANCELLED") {
+                    item {
+                        OutlinedButton(
+                            onClick = { onEditInvoice(invoice) },
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, BillProTheme.colors.primaryYellow),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp), tint = BillProTheme.colors.text)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Edit Bill", color = BillProTheme.colors.text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
                     item {
                         TextButton(
                             onClick = onCancelInvoice,

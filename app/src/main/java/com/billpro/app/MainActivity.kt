@@ -37,6 +37,9 @@ import java.util.Calendar
 import com.billpro.app.data.ProductEntity
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.billpro.app.sync.BusinessSyncManager
 import com.billpro.app.sync.SyncStatus
 import kotlinx.coroutines.flow.first
@@ -100,15 +103,33 @@ private fun BillProApp(
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val syncScope = rememberCoroutineScope()
+    val syncMgr = remember(context, dao) { BusinessSyncManager(context, dao) }
+
     LaunchedEffect(session.businessId) {
-        val invoices = dao.observeInvoices(session.businessId).first()
-        val products = dao.observeProducts(session.businessId).first()
-        if (invoices.isEmpty() && products.isEmpty()) {
-            val syncMgr = BusinessSyncManager(context, dao)
-            val res = syncMgr.restoreBusinessDataFromCloud(session.businessId)
-            if (res is SyncStatus.Success) {
-                Toast.makeText(context, "Business data restored from cloud!", Toast.LENGTH_SHORT).show()
+        val wasLocalEmpty = dao.observeInvoices(session.businessId).first().isEmpty() &&
+            dao.observeProducts(session.businessId).first().isEmpty()
+        val res = syncMgr.autoSyncOnStartupOrResume(session.businessId)
+        if (wasLocalEmpty && res is SyncStatus.Success) {
+            Toast.makeText(context, "Business data restored from cloud!", Toast.LENGTH_SHORT).show()
+        }
+        syncMgr.observeAndAutoSync(this, session.businessId)
+    }
+
+    DisposableEffect(session.businessId, lifecycleOwner) {
+        val unregisterNetwork = syncMgr.registerNetworkAutoSync(syncScope, session.businessId)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                syncScope.launch {
+                    syncMgr.autoSyncOnStartupOrResume(session.businessId)
+                }
             }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            unregisterNetwork()
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 

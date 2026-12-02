@@ -2,15 +2,27 @@ package com.billpro.app.sync
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import com.billpro.app.data.*
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed class SyncStatus {
     object Idle : SyncStatus()
@@ -25,6 +37,35 @@ class BusinessSyncManager(
     private val context: Context,
     private val dao: BillProDao
 ) {
+    companion object {
+        private val syncMutex = Mutex()
+        private val isRestoring = AtomicBoolean(false)
+        private const val PREFS_NAME = "billpro_sync_prefs"
+        private const val KEY_PENDING_PREFIX = "pending_sync_"
+        private const val KEY_LAST_SYNC_PREFIX = "last_sync_"
+    }
+
+    private val prefs by lazy {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    fun hasPendingLocalChanges(businessId: String): Boolean =
+        prefs.getBoolean("$KEY_PENDING_PREFIX$businessId", false)
+
+    fun markPendingLocalChanges(businessId: String) {
+        prefs.edit().putBoolean("$KEY_PENDING_PREFIX$businessId", true).apply()
+    }
+
+    private fun clearPendingLocalChanges(businessId: String) {
+        prefs.edit()
+            .putBoolean("$KEY_PENDING_PREFIX$businessId", false)
+            .putLong("$KEY_LAST_SYNC_PREFIX$businessId", System.currentTimeMillis())
+            .apply()
+    }
+
+    fun getLastSyncedAtMs(businessId: String): Long =
+        prefs.getLong("$KEY_LAST_SYNC_PREFIX$businessId", 0L)
+
     private fun isOnline(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
         val network = cm.activeNetwork ?: return false
@@ -47,10 +88,12 @@ class BusinessSyncManager(
             return@withContext SyncStatus.Offline("Local storage active. Cloud synchronization requires Firebase to be configured.")
         }
         if (!isOnline()) {
+            markPendingLocalChanges(businessId)
             return@withContext SyncStatus.Offline("No active internet connection. Changes saved locally on device.")
         }
 
-        try {
+        syncMutex.withLock {
+            try {
             val firestore = FirebaseFirestore.getInstance()
             val bizRef = firestore.collection("businesses").document(businessId)
 
@@ -161,9 +204,11 @@ class BusinessSyncManager(
                 bizRef.collection("cashbook").document("cb_${cb.id}").set(doc, SetOptions.merge()).await()
             }
 
-            SyncStatus.Success("Backed up ${localProducts.size} products, ${localCustomers.size} customers, ${localInvoices.size} invoices to Cloud Firestore.")
-        } catch (e: Exception) {
-            SyncStatus.Error(e.localizedMessage ?: "Sync error occurred.")
+                clearPendingLocalChanges(businessId)
+                SyncStatus.Success("Backed up ${localProducts.size} products, ${localCustomers.size} customers, ${localInvoices.size} invoices to Cloud Firestore.")
+            } catch (e: Exception) {
+                SyncStatus.Error(e.localizedMessage ?: "Sync error occurred.")
+            }
         }
     }
 
@@ -179,7 +224,9 @@ class BusinessSyncManager(
             return@withContext SyncStatus.Offline("No active internet connection to restore from cloud.")
         }
 
-        try {
+        syncMutex.withLock {
+            isRestoring.set(true)
+            try {
             val firestore = FirebaseFirestore.getInstance()
             val bizRef = firestore.collection("businesses").document(businessId)
 
@@ -221,6 +268,10 @@ class BusinessSyncManager(
                 val stock = doc.getDouble("stockQuantity") ?: 0.0
                 val lowThreshold = doc.getDouble("lowStockThreshold") ?: 5.0
                 val updated = doc.getLong("updatedAtEpochMs") ?: System.currentTimeMillis()
+                val existing = if (id > 0L) dao.getProductById(id, businessId) else null
+                if (existing != null && existing.updatedAtEpochMs > updated) {
+                    continue
+                }
 
                 val prod = ProductEntity(
                     id = id,
@@ -252,6 +303,10 @@ class BusinessSyncManager(
                 val address = doc.getString("address") ?: ""
                 val opening = doc.getLong("openingBalancePaise") ?: 0L
                 val updated = doc.getLong("updatedAtEpochMs") ?: System.currentTimeMillis()
+                val existingCust = if (id > 0L) dao.getCustomerById(id, businessId) else null
+                if (existingCust != null && existingCust.updatedAtEpochMs > updated) {
+                    continue
+                }
 
                 val cust = CustomerEntity(
                     id = id,
@@ -371,9 +426,96 @@ class BusinessSyncManager(
                 dao.insertCashbookEntry(entry)
             }
 
+            prefs.edit().putLong("$KEY_LAST_SYNC_PREFIX$businessId", System.currentTimeMillis()).apply()
             SyncStatus.Success("Restored $restoredProductsCount products, $restoredCustomersCount customers, and $restoredInvoicesCount invoices from Cloud Firestore.")
-        } catch (e: Exception) {
-            SyncStatus.Error(e.localizedMessage ?: "Failed to restore data from Cloud Firestore.")
+            } catch (e: Exception) {
+                SyncStatus.Error(e.localizedMessage ?: "Failed to restore data from Cloud Firestore.")
+            } finally {
+                isRestoring.set(false)
+            }
+        }
+    }
+
+    /**
+     * Smart two-way sync on app launch or resume:
+     * - If local changes are pending upload, push them to Firestore first.
+     * - Otherwise pull/merge any updates from Firestore, and if local data exists, ensure cloud is up to date.
+     */
+    suspend fun autoSyncOnStartupOrResume(businessId: String): SyncStatus {
+        if (!isFirebaseAvailable || !isOnline()) {
+            return SyncStatus.Offline("Offline - using local storage")
+        }
+        return if (hasPendingLocalChanges(businessId)) {
+            syncBusinessData(businessId)
+        } else {
+            val localInvoices = dao.observeInvoices(businessId).first()
+            val localProducts = dao.observeProducts(businessId).first()
+            val restoreRes = restoreBusinessDataFromCloud(businessId)
+            if (localInvoices.isNotEmpty() || localProducts.isNotEmpty()) {
+                syncBusinessData(businessId)
+            } else {
+                restoreRes
+            }
+        }
+    }
+
+    /**
+     * Observe local Room tables for this business and automatically push changes to Firestore
+     * after a short debounce window (2.5s), ignoring emissions caused by cloud restore.
+     */
+    fun observeAndAutoSync(scope: CoroutineScope, businessId: String): Job {
+        return scope.launch(Dispatchers.IO) {
+            combine(
+                dao.observeProducts(businessId),
+                dao.observeCustomers(businessId),
+                dao.observeInvoices(businessId),
+                dao.observeCashbook(businessId)
+            ) { _, _, _, _ -> Unit }
+                .drop(1) // Skip initial Room subscription emission
+                .collectLatest {
+                    if (isRestoring.get()) return@collectLatest
+                    markPendingLocalChanges(businessId)
+                    delay(2500L)
+                    if (!isRestoring.get() && isFirebaseAvailable && isOnline()) {
+                        syncBusinessData(businessId)
+                    }
+                }
+        }
+    }
+
+    /**
+     * Register a network callback so any pending local changes created offline are automatically
+     * pushed to Firestore as soon as internet connectivity returns.
+     * Returns an unregister lambda.
+     */
+    fun registerNetworkAutoSync(scope: CoroutineScope, businessId: String): () -> Unit {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return {}
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                scope.launch(Dispatchers.IO) {
+                    delay(1000L)
+                    if (hasPendingLocalChanges(businessId)) {
+                        syncBusinessData(businessId)
+                    } else {
+                        autoSyncOnStartupOrResume(businessId)
+                    }
+                }
+            }
+        }
+        return try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+            val unregister: () -> Unit = {
+                try {
+                    cm.unregisterNetworkCallback(callback)
+                } catch (_: Exception) {}
+            }
+            unregister
+        } catch (_: Exception) {
+            {}
         }
     }
 }

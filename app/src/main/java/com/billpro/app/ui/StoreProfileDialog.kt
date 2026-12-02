@@ -242,13 +242,38 @@ fun StoreProfileDialog(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.CloudSync, contentDescription = null, tint = BillProTheme.colors.accent, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("Cloud Firestore Sync", color = BillProTheme.colors.text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.CloudSync, contentDescription = null, tint = BillProTheme.colors.accent, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Cloud Firestore Sync", color = BillProTheme.colors.text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    Surface(
+                                        color = Color(0xFFE8F5E9),
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "AUTO-SYNC ON",
+                                            color = Color(0xFF2E7D32),
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                val lastSyncMs = remember(businessId, syncStatus) {
+                                    BusinessSyncManager(context, dao).getLastSyncedAtMs(businessId)
+                                }
+                                val lastSyncText = remember(lastSyncMs) {
+                                    if (lastSyncMs > 0L) {
+                                        val sdf = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault())
+                                        "Auto-sync is active. Last synced: ${sdf.format(java.util.Date(lastSyncMs))}"
+                                    } else {
+                                        "Auto-sync is active. Products, customers, and invoices sync automatically when online."
+                                    }
                                 }
                                 Text(
-                                    "Synchronize this business's products, customers, and invoices to Firestore cloud storage securely.",
+                                    lastSyncText,
                                     color = BillProTheme.colors.muted,
                                     fontSize = 11.sp,
                                     lineHeight = 15.sp

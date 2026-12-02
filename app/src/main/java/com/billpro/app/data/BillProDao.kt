@@ -148,9 +148,9 @@ interface BillProDao {
             0
         )) 
         FROM invoices 
-        WHERE customerId = :customerId AND businessId = :businessId AND status != 'CANCELLED'
+        WHERE customerId = :customerId AND businessId = :businessId AND status != 'CANCELLED' AND id != :excludeInvoiceId
     """)
-    suspend fun getCustomerUnpaidInvoiceBalance(customerId: Long, businessId: String): Long
+    suspend fun getCustomerUnpaidInvoiceBalance(customerId: Long, businessId: String, excludeInvoiceId: Long = 0L): Long
 
     // ----------------------------------------------------
     // INVOICES & LINES (ISOLATED BY BUSINESS)
@@ -400,6 +400,85 @@ interface BillProDao {
             )
         }
         return invoiceId
+    }
+
+    @Transaction
+    suspend fun updateInvoiceWithLines(
+        invoice: InvoiceEntity,
+        lines: List<InvoiceLineEntity>
+    ) {
+        val bizId = invoice.businessId
+        val oldInvoice = getInvoiceById(invoice.id, bizId) ?: return
+        val oldLines = getInvoiceLines(invoice.id, bizId)
+
+        if (oldInvoice.status != "CANCELLED") {
+            for (oldLine in oldLines) {
+                val prodId = oldLine.productId ?: continue
+                incrementProductStock(prodId, bizId, oldLine.quantity)
+            }
+        }
+
+        deleteInvoiceLines(invoice.id, bizId)
+        upsertInvoice(invoice)
+        val linesWithInvoiceId = lines.map { it.copy(id = 0L, invoiceId = invoice.id, businessId = bizId) }
+        insertInvoiceLines(linesWithInvoiceId)
+
+        if (invoice.status != "CANCELLED") {
+            for (newLine in linesWithInvoiceId) {
+                val prodId = newLine.productId ?: continue
+                decrementProductStock(prodId, bizId, newLine.quantity)
+            }
+        }
+
+        val oldQtyByProd = if (oldInvoice.status != "CANCELLED") {
+            oldLines.filter { it.productId != null }.groupBy { it.productId!! }.mapValues { (_, list) -> list.sumOf { it.quantity } }
+        } else emptyMap()
+        val newQtyByProd = if (invoice.status != "CANCELLED") {
+            linesWithInvoiceId.filter { it.productId != null }.groupBy { it.productId!! }.mapValues { (_, list) -> list.sumOf { it.quantity } }
+        } else emptyMap()
+
+        val allProdIds = (oldQtyByProd.keys + newQtyByProd.keys).distinct()
+        for (prodId in allProdIds) {
+            val oldQty = oldQtyByProd[prodId] ?: 0.0
+            val newQty = newQtyByProd[prodId] ?: 0.0
+            val stockDelta = oldQty - newQty
+            if (kotlin.math.abs(stockDelta) > 0.0001) {
+                val prod = getProductById(prodId, bizId)
+                val balanceAfter = prod?.stockQuantity ?: 0.0
+                val sampleLine = linesWithInvoiceId.firstOrNull { it.productId == prodId }
+                    ?: oldLines.firstOrNull { it.productId == prodId }
+                insertInventoryLedger(
+                    InventoryLedgerEntity(
+                        businessId = bizId,
+                        productId = prodId,
+                        productName = sampleLine?.description ?: prod?.name ?: "Item",
+                        createdAtEpochMs = System.currentTimeMillis(),
+                        movementType = "ADJUSTMENT",
+                        quantityChange = stockDelta,
+                        balanceAfter = balanceAfter,
+                        unitCostPaise = sampleLine?.unitPricePaise ?: 0L,
+                        totalCostPaise = ((sampleLine?.unitPricePaise ?: 0L) * kotlin.math.abs(stockDelta)).toLong(),
+                        reference = invoice.invoiceNumber,
+                        notes = "Edited invoice ${invoice.invoiceNumber}"
+                    )
+                )
+            }
+        }
+
+        val paymentDelta = invoice.paidPaise - oldInvoice.paidPaise
+        if (paymentDelta != 0L) {
+            insertCashbookEntry(
+                CashbookEntryEntity(
+                    businessId = bizId,
+                    createdAtEpochMs = System.currentTimeMillis(),
+                    direction = if (paymentDelta > 0) "IN" else "OUT",
+                    category = if (paymentDelta > 0) "Sales" else "Adjustment",
+                    description = if (paymentDelta > 0) "Additional payment on edit of ${invoice.invoiceNumber}" else "Payment reduced on edit of ${invoice.invoiceNumber}",
+                    amountPaise = kotlin.math.abs(paymentDelta),
+                    linkedInvoiceId = invoice.id
+                )
+            )
+        }
     }
 
     @Transaction
