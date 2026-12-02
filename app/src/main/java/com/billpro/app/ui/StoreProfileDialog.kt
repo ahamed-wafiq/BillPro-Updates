@@ -284,7 +284,7 @@ fun StoreProfileDialog(
                                         syncStatus = SyncStatus.Syncing
                                         coroutineScope.launch {
                                             val mgr = BusinessSyncManager(context, dao)
-                                            val res = mgr.syncBusinessData(businessId)
+                                            val res = mgr.syncBusinessData(businessId, forceFullSync = true)
                                             syncStatus = res
                                             when (res) {
                                                 is SyncStatus.Success -> Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()

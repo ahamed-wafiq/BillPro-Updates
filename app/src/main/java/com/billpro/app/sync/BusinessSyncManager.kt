@@ -22,6 +22,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
 sealed class SyncStatus {
@@ -43,7 +45,56 @@ class BusinessSyncManager(
         private const val PREFS_NAME = "billpro_sync_prefs"
         private const val KEY_PENDING_PREFIX = "pending_sync_"
         private const val KEY_LAST_SYNC_PREFIX = "last_sync_"
+        private const val KEY_FINGERPRINTS_PREFIX = "fingerprints_"
     }
+
+    private fun sha256Short(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return bytes.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun loadFingerprints(businessId: String): MutableMap<String, String> {
+        val raw = prefs.getString("$KEY_FINGERPRINTS_PREFIX$businessId", null) ?: return mutableMapOf()
+        return try {
+            val json = JSONObject(raw)
+            val map = mutableMapOf<String, String>()
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                map[k] = json.optString(k, "")
+            }
+            map
+        } catch (_: Exception) {
+            mutableMapOf()
+        }
+    }
+
+    private fun saveFingerprints(businessId: String, map: Map<String, String>) {
+        val json = JSONObject()
+        for ((k, v) in map) {
+            json.put(k, v)
+        }
+        prefs.edit().putString("$KEY_FINGERPRINTS_PREFIX$businessId", json.toString()).apply()
+    }
+
+    private fun storeFingerprint(s: StoreProfile): String =
+        sha256Short("${s.storeName}|${s.phone}|${s.email}|${s.address}|${s.gstin}|${s.termsAndConditions}")
+
+    private fun productFingerprint(p: ProductEntity): String =
+        sha256Short("${p.name}|${p.sku}|${p.barcode}|${p.unit}|${p.salePricePaise}|${p.purchasePricePaise}|${p.gstRatePercent}|${p.stockQuantity}|${p.lowStockThreshold}|${p.updatedAtEpochMs}")
+
+    private fun customerFingerprint(c: CustomerEntity): String =
+        sha256Short("${c.name}|${c.phone}|${c.gstin}|${c.address}|${c.openingBalancePaise}|${c.updatedAtEpochMs}")
+
+    private fun invoiceFingerprint(inv: InvoiceEntity, lines: List<InvoiceLineEntity>): String {
+        val linesSig = lines.joinToString(";") {
+            "${it.productId}:${it.description}:${it.quantity}:${it.unitPricePaise}:${it.unit}:${it.lineTotalPaise}"
+        }
+        return sha256Short("${inv.invoiceNumber}|${inv.customerId}|${inv.createdAtEpochMs}|${inv.subtotalPaise}|${inv.discountPaise}|${inv.previousBalancePaise}|${inv.totalPaise}|${inv.paidPaise}|${inv.status}|${inv.notes}|$linesSig")
+    }
+
+    private fun cashbookFingerprint(cb: CashbookEntryEntity): String =
+        sha256Short("${cb.createdAtEpochMs}|${cb.direction}|${cb.category}|${cb.description}|${cb.amountPaise}|${cb.linkedInvoiceId}")
 
     private val prefs by lazy {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -82,8 +133,9 @@ class BusinessSyncManager(
 
     /**
      * Upload local business data (Store profile, products, customers, invoices with lines, and cashbook) to Firestore.
+     * Uses incremental delta sync by default so only new or modified records consume Firestore writes.
      */
-    suspend fun syncBusinessData(businessId: String): SyncStatus = withContext(Dispatchers.IO) {
+    suspend fun syncBusinessData(businessId: String, forceFullSync: Boolean = false): SyncStatus = withContext(Dispatchers.IO) {
         if (!isFirebaseAvailable) {
             return@withContext SyncStatus.Offline("Local storage active. Cloud synchronization requires Firebase to be configured.")
         }
@@ -93,121 +145,155 @@ class BusinessSyncManager(
         }
 
         syncMutex.withLock {
+            val fingerprints = loadFingerprints(businessId)
+            var uploadedCount = 0
             try {
-            val firestore = FirebaseFirestore.getInstance()
-            val bizRef = firestore.collection("businesses").document(businessId)
+                val firestore = FirebaseFirestore.getInstance()
+                val bizRef = firestore.collection("businesses").document(businessId)
 
-            // 0. Sync Store Profile
-            val store = StoreProfile.load(context, businessId)
-            val storeDoc = hashMapOf(
-                "storeName" to store.storeName,
-                "phone" to store.phone,
-                "email" to store.email,
-                "address" to store.address,
-                "gstin" to store.gstin,
-                "termsAndConditions" to store.termsAndConditions,
-                "updatedAtEpochMs" to System.currentTimeMillis()
-            )
-            bizRef.set(storeDoc, SetOptions.merge()).await()
-
-            // 1. Sync Products
-            val localProducts = dao.observeProducts(businessId).first()
-            for (p in localProducts) {
-                val doc = hashMapOf(
-                    "id" to p.id,
-                    "businessId" to businessId,
-                    "name" to p.name,
-                    "sku" to p.sku,
-                    "barcode" to p.barcode,
-                    "unit" to p.unit,
-                    "salePricePaise" to p.salePricePaise,
-                    "purchasePricePaise" to p.purchasePricePaise,
-                    "gstRatePercent" to p.gstRatePercent,
-                    "stockQuantity" to p.stockQuantity,
-                    "lowStockThreshold" to p.lowStockThreshold,
-                    "updatedAtEpochMs" to p.updatedAtEpochMs
-                )
-                bizRef.collection("products").document("prod_${p.id}").set(doc, SetOptions.merge()).await()
-            }
-
-            // 2. Sync Customers
-            val localCustomers = dao.observeCustomers(businessId).first()
-            for (c in localCustomers) {
-                val doc = hashMapOf(
-                    "id" to c.id,
-                    "businessId" to businessId,
-                    "name" to c.name,
-                    "phone" to c.phone,
-                    "gstin" to c.gstin,
-                    "address" to c.address,
-                    "openingBalancePaise" to c.openingBalancePaise,
-                    "updatedAtEpochMs" to c.updatedAtEpochMs
-                )
-                bizRef.collection("customers").document("cust_${c.id}").set(doc, SetOptions.merge()).await()
-            }
-
-            // 3. Sync Invoices (including line items and previous balance)
-            val localInvoices = dao.observeInvoices(businessId).first()
-            for (inv in localInvoices) {
-                val lines = dao.getInvoiceLines(inv.id, businessId)
-                val linesList = lines.map { l ->
-                    hashMapOf(
-                        "id" to l.id,
-                        "productId" to (l.productId ?: 0L),
-                        "description" to l.description,
-                        "quantity" to l.quantity,
-                        "unitPricePaise" to l.unitPricePaise,
-                        "unit" to l.unit,
-                        "gstRatePercent" to l.gstRatePercent,
-                        "taxableValuePaise" to l.taxableValuePaise,
-                        "taxPaise" to l.taxPaise,
-                        "lineTotalPaise" to l.lineTotalPaise
+                // 0. Sync Store Profile
+                val store = StoreProfile.load(context, businessId)
+                val storeFp = storeFingerprint(store)
+                if (forceFullSync || fingerprints["store"] != storeFp) {
+                    val storeDoc = hashMapOf(
+                        "storeName" to store.storeName,
+                        "phone" to store.phone,
+                        "email" to store.email,
+                        "address" to store.address,
+                        "gstin" to store.gstin,
+                        "termsAndConditions" to store.termsAndConditions,
+                        "updatedAtEpochMs" to System.currentTimeMillis()
                     )
+                    bizRef.set(storeDoc, SetOptions.merge()).await()
+                    fingerprints["store"] = storeFp
+                    uploadedCount++
                 }
 
-                val doc = hashMapOf(
-                    "id" to inv.id,
-                    "businessId" to businessId,
-                    "invoiceNumber" to inv.invoiceNumber,
-                    "customerId" to (inv.customerId ?: 0L),
-                    "createdAtEpochMs" to inv.createdAtEpochMs,
-                    "placeOfSupplyStateCode" to inv.placeOfSupplyStateCode,
-                    "isInterState" to inv.isInterState,
-                    "subtotalPaise" to inv.subtotalPaise,
-                    "cgstPaise" to inv.cgstPaise,
-                    "sgstPaise" to inv.sgstPaise,
-                    "igstPaise" to inv.igstPaise,
-                    "discountPaise" to inv.discountPaise,
-                    "previousBalancePaise" to inv.previousBalancePaise,
-                    "totalPaise" to inv.totalPaise,
-                    "paidPaise" to inv.paidPaise,
-                    "status" to inv.status,
-                    "notes" to inv.notes,
-                    "lines" to linesList
-                )
-                bizRef.collection("invoices").document("inv_${inv.id}").set(doc, SetOptions.merge()).await()
-            }
+                // 1. Sync Products (only changed/new)
+                val localProducts = dao.observeProducts(businessId).first()
+                for (p in localProducts) {
+                    val key = "prod_${p.id}"
+                    val fp = productFingerprint(p)
+                    if (!forceFullSync && fingerprints[key] == fp) continue
+                    val doc = hashMapOf(
+                        "id" to p.id,
+                        "businessId" to businessId,
+                        "name" to p.name,
+                        "sku" to p.sku,
+                        "barcode" to p.barcode,
+                        "unit" to p.unit,
+                        "salePricePaise" to p.salePricePaise,
+                        "purchasePricePaise" to p.purchasePricePaise,
+                        "gstRatePercent" to p.gstRatePercent,
+                        "stockQuantity" to p.stockQuantity,
+                        "lowStockThreshold" to p.lowStockThreshold,
+                        "updatedAtEpochMs" to p.updatedAtEpochMs
+                    )
+                    bizRef.collection("products").document(key).set(doc, SetOptions.merge()).await()
+                    fingerprints[key] = fp
+                    uploadedCount++
+                }
 
-            // 4. Sync Cashbook Entries
-            val localCashbook = dao.observeCashbook(businessId).first()
-            for (cb in localCashbook) {
-                val doc = hashMapOf(
-                    "id" to cb.id,
-                    "businessId" to businessId,
-                    "createdAtEpochMs" to cb.createdAtEpochMs,
-                    "direction" to cb.direction,
-                    "category" to cb.category,
-                    "description" to cb.description,
-                    "amountPaise" to cb.amountPaise,
-                    "linkedInvoiceId" to (cb.linkedInvoiceId ?: 0L)
-                )
-                bizRef.collection("cashbook").document("cb_${cb.id}").set(doc, SetOptions.merge()).await()
-            }
+                // 2. Sync Customers (only changed/new)
+                val localCustomers = dao.observeCustomers(businessId).first()
+                for (c in localCustomers) {
+                    val key = "cust_${c.id}"
+                    val fp = customerFingerprint(c)
+                    if (!forceFullSync && fingerprints[key] == fp) continue
+                    val doc = hashMapOf(
+                        "id" to c.id,
+                        "businessId" to businessId,
+                        "name" to c.name,
+                        "phone" to c.phone,
+                        "gstin" to c.gstin,
+                        "address" to c.address,
+                        "openingBalancePaise" to c.openingBalancePaise,
+                        "updatedAtEpochMs" to c.updatedAtEpochMs
+                    )
+                    bizRef.collection("customers").document(key).set(doc, SetOptions.merge()).await()
+                    fingerprints[key] = fp
+                    uploadedCount++
+                }
+
+                // 3. Sync Invoices (only changed/new, including line items and previous balance)
+                val localInvoices = dao.observeInvoices(businessId).first()
+                for (inv in localInvoices) {
+                    val lines = dao.getInvoiceLines(inv.id, businessId)
+                    val key = "inv_${inv.id}"
+                    val fp = invoiceFingerprint(inv, lines)
+                    if (!forceFullSync && fingerprints[key] == fp) continue
+                    val linesList = lines.map { l ->
+                        hashMapOf(
+                            "id" to l.id,
+                            "productId" to (l.productId ?: 0L),
+                            "description" to l.description,
+                            "quantity" to l.quantity,
+                            "unitPricePaise" to l.unitPricePaise,
+                            "unit" to l.unit,
+                            "gstRatePercent" to l.gstRatePercent,
+                            "taxableValuePaise" to l.taxableValuePaise,
+                            "taxPaise" to l.taxPaise,
+                            "lineTotalPaise" to l.lineTotalPaise
+                        )
+                    }
+
+                    val doc = hashMapOf(
+                        "id" to inv.id,
+                        "businessId" to businessId,
+                        "invoiceNumber" to inv.invoiceNumber,
+                        "customerId" to (inv.customerId ?: 0L),
+                        "createdAtEpochMs" to inv.createdAtEpochMs,
+                        "placeOfSupplyStateCode" to inv.placeOfSupplyStateCode,
+                        "isInterState" to inv.isInterState,
+                        "subtotalPaise" to inv.subtotalPaise,
+                        "cgstPaise" to inv.cgstPaise,
+                        "sgstPaise" to inv.sgstPaise,
+                        "igstPaise" to inv.igstPaise,
+                        "discountPaise" to inv.discountPaise,
+                        "previousBalancePaise" to inv.previousBalancePaise,
+                        "totalPaise" to inv.totalPaise,
+                        "paidPaise" to inv.paidPaise,
+                        "status" to inv.status,
+                        "notes" to inv.notes,
+                        "lines" to linesList
+                    )
+                    bizRef.collection("invoices").document(key).set(doc, SetOptions.merge()).await()
+                    fingerprints[key] = fp
+                    uploadedCount++
+                }
+
+                // 4. Sync Cashbook Entries (only changed/new)
+                val localCashbook = dao.observeCashbook(businessId).first()
+                for (cb in localCashbook) {
+                    val key = "cb_${cb.id}"
+                    val fp = cashbookFingerprint(cb)
+                    if (!forceFullSync && fingerprints[key] == fp) continue
+                    val doc = hashMapOf(
+                        "id" to cb.id,
+                        "businessId" to businessId,
+                        "createdAtEpochMs" to cb.createdAtEpochMs,
+                        "direction" to cb.direction,
+                        "category" to cb.category,
+                        "description" to cb.description,
+                        "amountPaise" to cb.amountPaise,
+                        "linkedInvoiceId" to (cb.linkedInvoiceId ?: 0L)
+                    )
+                    bizRef.collection("cashbook").document(key).set(doc, SetOptions.merge()).await()
+                    fingerprints[key] = fp
+                    uploadedCount++
+                }
 
                 clearPendingLocalChanges(businessId)
-                SyncStatus.Success("Backed up ${localProducts.size} products, ${localCustomers.size} customers, ${localInvoices.size} invoices to Cloud Firestore.")
+                val msg = when {
+                    forceFullSync -> "Backed up ${localProducts.size} products, ${localCustomers.size} customers, ${localInvoices.size} invoices to Cloud Firestore."
+                    uploadedCount == 0 -> "Already up to date with Cloud Firestore."
+                    else -> "Synced $uploadedCount changed item(s) to Cloud Firestore."
+                }
+                SyncStatus.Success(msg)
             } catch (e: Exception) {
                 SyncStatus.Error(e.localizedMessage ?: "Sync error occurred.")
+            } finally {
+                saveFingerprints(businessId, fingerprints)
             }
         }
     }
@@ -226,6 +312,7 @@ class BusinessSyncManager(
 
         syncMutex.withLock {
             isRestoring.set(true)
+            val fingerprints = loadFingerprints(businessId)
             try {
             val firestore = FirebaseFirestore.getInstance()
             val bizRef = firestore.collection("businesses").document(businessId)
@@ -249,6 +336,7 @@ class BusinessSyncManager(
                         termsAndConditions = terms
                     )
                     StoreProfile.save(context, profile, businessId)
+                    fingerprints["store"] = storeFingerprint(profile)
                 }
             }
 
@@ -288,6 +376,7 @@ class BusinessSyncManager(
                     updatedAtEpochMs = updated
                 )
                 dao.upsertProduct(prod)
+                fingerprints["prod_${prod.id}"] = productFingerprint(prod)
                 restoredProductsCount++
             }
 
@@ -319,6 +408,7 @@ class BusinessSyncManager(
                     updatedAtEpochMs = updated
                 )
                 dao.upsertCustomer(cust)
+                fingerprints["cust_${cust.id}"] = customerFingerprint(cust)
                 restoredCustomersCount++
             }
 
@@ -406,6 +496,9 @@ class BusinessSyncManager(
                         dao.deleteInvoiceLines(finalInvoiceId, businessId)
                         dao.insertInvoiceLines(dbLines)
                     }
+                    fingerprints["inv_${finalInvoiceId}"] = invoiceFingerprint(invoice.copy(id = finalInvoiceId), dbLines)
+                } else {
+                    fingerprints["inv_${finalInvoiceId}"] = invoiceFingerprint(invoice.copy(id = finalInvoiceId), emptyList())
                 }
                 restoredInvoicesCount++
             }
@@ -432,6 +525,7 @@ class BusinessSyncManager(
                     linkedInvoiceId = linkedInv
                 )
                 dao.insertCashbookEntry(entry)
+                fingerprints["cb_${entry.id}"] = cashbookFingerprint(entry)
             }
 
             prefs.edit().putLong("$KEY_LAST_SYNC_PREFIX$businessId", System.currentTimeMillis()).apply()
@@ -439,6 +533,7 @@ class BusinessSyncManager(
             } catch (e: Exception) {
                 SyncStatus.Error(e.localizedMessage ?: "Failed to restore data from Cloud Firestore.")
             } finally {
+                saveFingerprints(businessId, fingerprints)
                 isRestoring.set(false)
             }
         }
