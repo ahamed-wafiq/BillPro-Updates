@@ -343,8 +343,15 @@ class BusinessSyncManager(
                 val status = doc.getString("status") ?: "PAID"
                 val notes = doc.getString("notes") ?: ""
 
+                val existingInv = if (id > 0L) dao.getInvoiceById(id, businessId) else null
+                val targetId = if (existingInv != null && existingInv.invoiceNumber != invNum) {
+                    0L // Prevent overwriting a different local bill when IDs collide across devices
+                } else {
+                    id
+                }
+
                 val invoice = InvoiceEntity(
-                    id = id,
+                    id = targetId,
                     businessId = businessId,
                     invoiceNumber = invNum,
                     customerId = custId,
@@ -362,14 +369,15 @@ class BusinessSyncManager(
                     status = status,
                     notes = notes
                 )
-                dao.upsertInvoice(invoice)
+                val savedInvoiceId = dao.upsertInvoice(invoice)
+                val finalInvoiceId = if (targetId == 0L) savedInvoiceId else id
 
                 // Restore line items
                 val rawLines = doc.get("lines") as? List<*>
                 if (rawLines != null) {
                     val dbLines = rawLines.mapNotNull { item ->
                         val m = item as? Map<*, *> ?: return@mapNotNull null
-                        val lineId = (m["id"] as? Number)?.toLong() ?: 0L
+                        val lineId = if (targetId == 0L) 0L else ((m["id"] as? Number)?.toLong() ?: 0L)
                         val prodId = (m["productId"] as? Number)?.toLong()?.takeIf { it > 0 }
                         val desc = (m["description"] as? String) ?: "Item"
                         val qty = (m["quantity"] as? Number)?.toDouble() ?: 1.0
@@ -382,7 +390,7 @@ class BusinessSyncManager(
                         InvoiceLineEntity(
                             id = lineId,
                             businessId = businessId,
-                            invoiceId = id,
+                            invoiceId = finalInvoiceId,
                             productId = prodId,
                             description = desc,
                             quantity = qty,
@@ -395,7 +403,7 @@ class BusinessSyncManager(
                         )
                     }
                     if (dbLines.isNotEmpty()) {
-                        dao.deleteInvoiceLines(id, businessId)
+                        dao.deleteInvoiceLines(finalInvoiceId, businessId)
                         dao.insertInvoiceLines(dbLines)
                     }
                 }
@@ -437,25 +445,20 @@ class BusinessSyncManager(
     }
 
     /**
-     * Smart two-way sync on app launch or resume:
-     * - If local changes are pending upload, push them to Firestore first.
-     * - Otherwise pull/merge any updates from Firestore, and if local data exists, ensure cloud is up to date.
+     * Safe auto-sync on app launch or resume:
+     * - Only restores from cloud automatically when the local database is completely empty (e.g., new device).
+     * - When local data already exists, pushes local changes to Firestore without overwriting local bills.
      */
     suspend fun autoSyncOnStartupOrResume(businessId: String): SyncStatus {
         if (!isFirebaseAvailable || !isOnline()) {
             return SyncStatus.Offline("Offline - using local storage")
         }
-        return if (hasPendingLocalChanges(businessId)) {
-            syncBusinessData(businessId)
+        val localInvoices = dao.observeInvoices(businessId).first()
+        val localProducts = dao.observeProducts(businessId).first()
+        return if (localInvoices.isEmpty() && localProducts.isEmpty() && !hasPendingLocalChanges(businessId)) {
+            restoreBusinessDataFromCloud(businessId)
         } else {
-            val localInvoices = dao.observeInvoices(businessId).first()
-            val localProducts = dao.observeProducts(businessId).first()
-            val restoreRes = restoreBusinessDataFromCloud(businessId)
-            if (localInvoices.isNotEmpty() || localProducts.isNotEmpty()) {
-                syncBusinessData(businessId)
-            } else {
-                restoreRes
-            }
+            syncBusinessData(businessId)
         }
     }
 
