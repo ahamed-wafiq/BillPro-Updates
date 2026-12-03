@@ -991,9 +991,10 @@ private fun CreateInvoiceView(
         }
     }
 
-    val primaryBlue = Color(0xFF0E5A9A)
-    val summaryTint = Color(0xFFE9EFF6)
-    val rowTint = Color(0xFFF0F4F8)
+    val primaryYellow = BillProTheme.colors.primaryYellow
+    val accentAmber = Color(0xFFB4690E)
+    val summaryTint = Color(0xFFFAF6E5)
+    val rowTint = Color(0xFFFAF8F0)
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -1085,7 +1086,8 @@ private fun CreateInvoiceView(
                     Box(modifier = Modifier.weight(1f)) {
                         Surface(
                             shape = RoundedCornerShape(24.dp),
-                            color = Color(0xFFF1F3F6),
+                            color = Color(0xFFF7F5EC),
+                            border = if (selectedCustomer != null) androidx.compose.foundation.BorderStroke(1.dp, primaryYellow) else null,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { isCustomerDropdownOpen = true }
@@ -1098,7 +1100,7 @@ private fun CreateInvoiceView(
                                 Icon(
                                     Icons.Default.PersonOutline,
                                     contentDescription = null,
-                                    tint = if (selectedCustomer != null) primaryBlue else Color(0xFF7A869A),
+                                    tint = if (selectedCustomer != null) accentAmber else Color(0xFF777777),
                                     modifier = Modifier.size(18.dp)
                                 )
                                 if (selectedCustomer != null) {
@@ -1151,7 +1153,7 @@ private fun CreateInvoiceView(
                                             },
                                             singleLine = true,
                                             textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF191919), fontWeight = FontWeight.Medium),
-                                            cursorBrush = SolidColor(primaryBlue),
+                                            cursorBrush = SolidColor(accentAmber),
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                     }
@@ -1292,12 +1294,12 @@ private fun CreateInvoiceView(
                                         },
                                         singleLine = true,
                                         textStyle = TextStyle(fontSize = 15.sp, color = Color(0xFF191919), fontWeight = FontWeight.Medium),
-                                        cursorBrush = SolidColor(primaryBlue),
+                                        cursorBrush = SolidColor(accentAmber),
                                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                 }
-                                HorizontalDivider(thickness = 1.5.dp, color = primaryBlue)
+                                HorizontalDivider(thickness = 1.5.dp, color = primaryYellow)
                             }
                             if (draftDescription.isNotBlank()) {
                                 IconButton(
@@ -1316,7 +1318,7 @@ private fun CreateInvoiceView(
                                     onClick = { isCatalogDialogOpen = true },
                                     modifier = Modifier.size(28.dp)
                                 ) {
-                                    Icon(Icons.Default.Inventory2, contentDescription = "Browse Catalog", tint = primaryBlue, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Inventory2, contentDescription = "Browse Catalog", tint = accentAmber, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -1343,7 +1345,7 @@ private fun CreateInvoiceView(
                                                 "₹" + String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0),
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 13.sp,
-                                                color = primaryBlue
+                                                color = accentAmber
                                             )
                                         }
                                     },
@@ -1380,7 +1382,7 @@ private fun CreateInvoiceView(
                                     singleLine = true,
                                     textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF191919), fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center),
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
-                                    cursorBrush = SolidColor(primaryBlue),
+                                    cursorBrush = SolidColor(accentAmber),
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
@@ -1427,7 +1429,7 @@ private fun CreateInvoiceView(
                                     textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF191919), fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center),
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
                                     keyboardActions = KeyboardActions(onDone = { addDraftItem() }),
-                                    cursorBrush = SolidColor(primaryBlue),
+                                    cursorBrush = SolidColor(accentAmber),
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
@@ -1589,7 +1591,7 @@ private fun CreateInvoiceView(
                                         singleLine = true,
                                         textStyle = TextStyle(fontSize = 13.sp, color = Color(0xFF191919), fontWeight = FontWeight.Bold, textAlign = TextAlign.End),
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        cursorBrush = SolidColor(primaryBlue),
+                                        cursorBrush = SolidColor(accentAmber),
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                     HorizontalDivider(thickness = 1.dp, color = Color(0xFF9AA3B2))
@@ -1602,6 +1604,10 @@ private fun CreateInvoiceView(
                                             manualPreviousBalanceText = if (customerPastBalancePaise % 100 == 0L) (customerPastBalancePaise / 100).toString() else String.format(Locale.ENGLISH, "%.2f", customerPastBalancePaise / 100.0)
                                         }
                                     },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = primaryYellow,
+                                        checkmarkColor = Color(0xFF191919)
+                                    ),
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -1629,7 +1635,7 @@ private fun CreateInvoiceView(
                                         singleLine = true,
                                         textStyle = TextStyle(fontSize = 13.sp, color = Color(0xFF6B778C), textAlign = TextAlign.End),
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        cursorBrush = SolidColor(primaryBlue),
+                                        cursorBrush = SolidColor(accentAmber),
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                     HorizontalDivider(thickness = 1.dp, color = Color(0xFF9AA3B2))
@@ -1651,7 +1657,7 @@ private fun CreateInvoiceView(
                                         singleLine = true,
                                         textStyle = TextStyle(fontSize = 13.sp, color = Color(0xFF191919), fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End),
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        cursorBrush = SolidColor(primaryBlue),
+                                        cursorBrush = SolidColor(accentAmber),
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                     HorizontalDivider(thickness = 1.dp, color = Color(0xFF9AA3B2))
@@ -1673,7 +1679,7 @@ private fun CreateInvoiceView(
                                         onValueChange = { notes = it },
                                         singleLine = true,
                                         textStyle = TextStyle(fontSize = 12.sp, color = Color(0xFF191919)),
-                                        cursorBrush = SolidColor(primaryBlue),
+                                        cursorBrush = SolidColor(accentAmber),
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                     HorizontalDivider(thickness = 1.dp, color = Color(0xFF9AA3B2))
@@ -1704,7 +1710,7 @@ private fun CreateInvoiceView(
                                             val selected = paymentMode == mode
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),
-                                                color = if (selected) primaryBlue else Color.Transparent,
+                                                color = if (selected) primaryYellow else Color.Transparent,
                                                 modifier = Modifier.clickable {
                                                     paymentMode = mode
                                                     if (mode == "Credit") {
@@ -1718,7 +1724,7 @@ private fun CreateInvoiceView(
                                                     text = mode,
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = if (selected) Color.White else Color(0xFF6B778C),
+                                                    color = if (selected) Color(0xFF191919) else Color(0xFF777777),
                                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                                 )
                                             }
@@ -1729,7 +1735,7 @@ private fun CreateInvoiceView(
                                     Text(
                                         text = "+ Note",
                                         fontSize = 11.sp,
-                                        color = primaryBlue,
+                                        color = accentAmber,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.clickable { isNoteEditorVisible = true }
                                     )
@@ -1740,7 +1746,7 @@ private fun CreateInvoiceView(
                                 text = "₹" + String.format(Locale.ENGLISH, "%.2f", totalAmountPaise / 100.0),
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                color = primaryBlue
+                                color = Color(0xFF191919)
                             )
                         }
 
@@ -1762,10 +1768,10 @@ private fun CreateInvoiceView(
                                             singleLine = true,
                                             textStyle = TextStyle(fontSize = 13.sp, color = Color(0xFF191919), fontWeight = FontWeight.Bold, textAlign = TextAlign.End),
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                            cursorBrush = SolidColor(primaryBlue),
+                                            cursorBrush = SolidColor(accentAmber),
                                             modifier = Modifier.fillMaxWidth()
                                         )
-                                        HorizontalDivider(thickness = 1.dp, color = primaryBlue)
+                                        HorizontalDivider(thickness = 1.dp, color = primaryYellow)
                                     }
                                 }
                                 Text(
@@ -1786,7 +1792,7 @@ private fun CreateInvoiceView(
                         ) {
                             Button(
                                 onClick = { saveInvoice(onInvoiceCreated) },
-                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue, contentColor = Color.White),
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryYellow, contentColor = Color(0xFF191919)),
                                 shape = RoundedCornerShape(24.dp),
                                 contentPadding = PaddingValues(vertical = 11.dp),
                                 modifier = Modifier.weight(1f)
@@ -1798,7 +1804,7 @@ private fun CreateInvoiceView(
 
                             Button(
                                 onClick = { saveInvoice(onInvoiceCreatedAndShare) },
-                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue, contentColor = Color.White),
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryYellow, contentColor = Color(0xFF191919)),
                                 shape = RoundedCornerShape(24.dp),
                                 contentPadding = PaddingValues(vertical = 11.dp),
                                 modifier = Modifier.weight(1f)
@@ -1810,7 +1816,7 @@ private fun CreateInvoiceView(
 
                             Button(
                                 onClick = { saveInvoice(onInvoiceCreatedAndPrint) },
-                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue, contentColor = Color.White),
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryYellow, contentColor = Color(0xFF191919)),
                                 shape = RoundedCornerShape(24.dp),
                                 contentPadding = PaddingValues(vertical = 11.dp),
                                 modifier = Modifier.weight(1f)
@@ -1867,7 +1873,7 @@ private fun CreateInvoiceView(
                                     Text(
                                         "₹" + String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0),
                                         fontWeight = FontWeight.Bold,
-                                        color = primaryBlue
+                                        color = accentAmber
                                     )
                                 }
                             }
