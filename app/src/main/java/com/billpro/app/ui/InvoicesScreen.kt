@@ -15,6 +15,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -24,8 +26,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -112,8 +117,34 @@ fun InvoicesScreen(
                     val created = dao.getInvoiceById(invoiceId, businessId)
                     selectedInvoiceForDetail = created
                     snackbarHostState.showSnackbar(
-                        if (wasEditing) "Invoice updated successfully" else "Invoice generated successfully"
+                        if (wasEditing) "Invoice updated successfully" else "Invoice saved successfully"
                     )
+                }
+            },
+            onInvoiceCreatedAndPrint = { invoiceId ->
+                isCreateDialogOpen = false
+                invoiceToEdit = null
+                coroutineScope.launch {
+                    val created = dao.getInvoiceById(invoiceId, businessId)
+                    if (created != null) {
+                        printLines = dao.getInvoiceLines(created.id, businessId)
+                        storeProfileState = StoreProfile.load(context, businessId)
+                        invoiceForPrintPreview = created
+                    }
+                }
+            },
+            onInvoiceCreatedAndShare = { invoiceId ->
+                isCreateDialogOpen = false
+                invoiceToEdit = null
+                coroutineScope.launch {
+                    val created = dao.getInvoiceById(invoiceId, businessId)
+                    if (created != null) {
+                        val lines = dao.getInvoiceLines(created.id, businessId)
+                        val store = StoreProfile.load(context, businessId)
+                        val cust = created.customerId?.let { customerMap[it] }
+                        val pdf = InvoicePdfGenerator.generateInvoicePdf(context, created, lines, cust, store)
+                        InvoicePdfGenerator.shareInvoicePdf(context, pdf)
+                    }
                 }
             }
         )
@@ -626,7 +657,9 @@ private fun CreateInvoiceView(
     customers: List<CustomerEntity>,
     editingInvoice: InvoiceEntity? = null,
     onDismiss: () -> Unit,
-    onInvoiceCreated: (Long) -> Unit
+    onInvoiceCreated: (Long) -> Unit,
+    onInvoiceCreatedAndPrint: (Long) -> Unit = onInvoiceCreated,
+    onInvoiceCreatedAndShare: (Long) -> Unit = onInvoiceCreated
 ) {
     val isEditing = editingInvoice != null
     val coroutineScope = rememberCoroutineScope()
@@ -635,6 +668,7 @@ private fun CreateInvoiceView(
     var billDateOption by remember(editingInvoice?.id) {
         mutableStateOf(if (editingInvoice != null) "ORIGINAL" else "TODAY")
     }
+    var isDateMenuOpen by remember { mutableStateOf(false) }
 
     val autoInvoiceNo = remember(billDateOption, editingInvoice?.id) {
         if (editingInvoice != null) {
@@ -657,23 +691,40 @@ private fun CreateInvoiceView(
             invoiceNumber = autoInvoiceNo
         }
     }
+
     var selectedCustomerId by remember(editingInvoice?.id) { mutableStateOf(editingInvoice?.customerId) }
     var hasUserChangedCustomerInEdit by remember(editingInvoice?.id) { mutableStateOf(false) }
-    var customerSearchQuery by remember { mutableStateOf("") }
-    var productSearchQuery by remember { mutableStateOf("") }
-    var isBrowseCatalogOpen by remember { mutableStateOf(false) }
+    var customerSearchQuery by remember(editingInvoice?.id) { mutableStateOf("") }
+    var isCustomerDropdownOpen by remember { mutableStateOf(false) }
+
+    // Inline Item Entry state (matches clean single-screen UI)
+    var draftProduct by remember { mutableStateOf<ProductEntity?>(null) }
+    var draftDescription by remember { mutableStateOf("") }
+    var draftQtyText by remember { mutableStateOf("1") }
+    var draftUnit by remember { mutableStateOf("pcs") }
+    var draftRateText by remember { mutableStateOf("") }
+    var isUnitMenuOpen by remember { mutableStateOf(false) }
+    var isProductDropdownOpen by remember { mutableStateOf(false) }
+    var isCatalogDialogOpen by remember { mutableStateOf(false) }
 
     var discountText by remember(editingInvoice?.id) {
         val initialDiscount = editingInvoice?.discountPaise ?: 0L
         mutableStateOf(
-            if (initialDiscount > 0L) {
-                if (initialDiscount % 100 == 0L) (initialDiscount / 100).toString()
-                else String.format(Locale.ENGLISH, "%.2f", initialDiscount / 100.0)
-            } else "0"
+            if (initialDiscount > 0L) String.format(Locale.ENGLISH, "%.2f", initialDiscount / 100.0)
+            else "0.00"
         )
     }
-    var paymentMode by remember { mutableStateOf("Cash") }
+    var discountPercentText by remember(editingInvoice?.id) { mutableStateOf("0.00") }
+    var paymentMode by remember(editingInvoice?.id) {
+        mutableStateOf(
+            if (editingInvoice != null && editingInvoice.paidPaise < editingInvoice.totalPaise) "Credit"
+            else "Cash"
+        )
+    }
     var notes by remember(editingInvoice?.id) { mutableStateOf(editingInvoice?.notes ?: "") }
+    var isNoteEditorVisible by remember(editingInvoice?.id) {
+        mutableStateOf(!editingInvoice?.notes.isNullOrBlank())
+    }
 
     // Previous Balance states: auto-calculated from customer account + manual user entry/override
     var includePreviousBalance by remember(editingInvoice?.id) {
@@ -689,7 +740,6 @@ private fun CreateInvoiceView(
             } else "0"
         )
     }
-    var isManualBalanceOverridden by remember(editingInvoice?.id) { mutableStateOf(false) }
 
     val selectedCustomer = remember(selectedCustomerId, customers) {
         selectedCustomerId?.let { id -> customers.firstOrNull { it.id == id } }
@@ -709,14 +759,12 @@ private fun CreateInvoiceView(
                     if (pastDue % 100 == 0L) (pastDue / 100).toString()
                     else String.format(Locale.ENGLISH, "%.2f", pastDue / 100.0)
                 } else "0"
-                isManualBalanceOverridden = false
             }
         } else {
             customerPastBalancePaise = 0L
             if (!isEditing || hasUserChangedCustomerInEdit) {
                 includePreviousBalance = false
                 manualPreviousBalanceText = "0"
-                isManualBalanceOverridden = false
             }
         }
     }
@@ -743,38 +791,43 @@ private fun CreateInvoiceView(
         }
     }
 
-    // Filter customers based on search query
     val filteredCustomers = remember(customers, customerSearchQuery) {
         if (customerSearchQuery.isBlank()) {
             customers.take(8)
         } else {
             val q = customerSearchQuery.trim().lowercase()
-            customers.filter { it.name.lowercase().contains(q) || it.phone.contains(q) }
+            customers.filter { it.name.lowercase().contains(q) || it.phone.contains(q) }.take(8)
         }
     }
 
-    // Filter products based on search query
-    val filteredProducts = remember(availableProducts, productSearchQuery) {
-        if (productSearchQuery.isBlank()) {
+    val filteredProducts = remember(availableProducts, draftDescription) {
+        if (draftDescription.isBlank()) {
             emptyList()
         } else {
-            val q = productSearchQuery.trim().lowercase()
+            val q = draftDescription.trim().lowercase()
             availableProducts.filter {
                 it.name.lowercase().contains(q) ||
-                it.sku.lowercase().contains(q) ||
-                it.barcode.lowercase().contains(q)
-            }
+                    it.sku.lowercase().contains(q) ||
+                    it.barcode.lowercase().contains(q)
+            }.take(6)
         }
     }
 
-    // Totals calculation (No GST)
+    // Totals calculation
     val subtotalPaise = remember(lineItems.toList()) {
         lineItems.sumOf { it.lineTotalPaise }
     }
 
     val discountPaise = remember(discountText) {
         val discountRupees = discountText.toDoubleOrNull() ?: 0.0
-        (discountRupees * 100).toLong().coerceAtLeast(0)
+        (discountRupees * 100).toLong().coerceAtLeast(0L)
+    }
+
+    LaunchedEffect(editingInvoice?.id, subtotalPaise) {
+        if (editingInvoice != null && subtotalPaise > 0L && discountPaise > 0L) {
+            val pct = (discountPaise.toDouble() / subtotalPaise.toDouble()) * 100.0
+            discountPercentText = String.format(Locale.ENGLISH, "%.2f", pct)
+        }
     }
 
     val enteredPreviousBalancePaise = remember(manualPreviousBalanceText) {
@@ -788,7 +841,7 @@ private fun CreateInvoiceView(
     } else 0L
 
     val totalAmountPaise = remember(subtotalPaise, discountPaise, appliedPreviousBalancePaise) {
-        (subtotalPaise - discountPaise + appliedPreviousBalancePaise).coerceAtLeast(0)
+        (subtotalPaise - discountPaise + appliedPreviousBalancePaise).coerceAtLeast(0L)
     }
 
     var paidAmountText by remember(editingInvoice?.id) {
@@ -797,1116 +850,1036 @@ private fun CreateInvoiceView(
             else ""
         )
     }
-    LaunchedEffect(totalAmountPaise) {
+    LaunchedEffect(totalAmountPaise, paymentMode) {
         if (!isEditing) {
-            paidAmountText = String.format(Locale.ENGLISH, "%.2f", totalAmountPaise / 100.0)
+            paidAmountText = if (paymentMode == "Credit") "0.00" else String.format(Locale.ENGLISH, "%.2f", totalAmountPaise / 100.0)
         }
     }
 
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
+    val unitOptions = remember { listOf("pcs", "kg", "ltr", "gm", "ml", "box", "pack", "mtr", "dozen", "bag") }
+
+    fun addDraftItem(): Boolean {
+        val desc = draftDescription.trim()
+        if (desc.isBlank()) {
+            errorMessage = "Enter item description"
+            return false
+        }
+        val qty = draftQtyText.toDoubleOrNull() ?: 0.0
+        if (qty <= 0.0) {
+            errorMessage = "Quantity must be greater than 0"
+            return false
+        }
+        val rateRupees = draftRateText.toDoubleOrNull() ?: (draftProduct?.salePricePaise?.div(100.0) ?: 0.0)
+        val ratePaise = (rateRupees * 100).toLong().coerceAtLeast(0L)
+
+        lineItems.add(
+            DraftLineItem(
+                product = draftProduct,
+                description = desc,
+                quantity = qty,
+                unitPricePaise = ratePaise,
+                unit = draftUnit.ifBlank { "pcs" }
+            )
+        )
+        draftProduct = null
+        draftDescription = ""
+        draftQtyText = "1"
+        draftUnit = "pcs"
+        draftRateText = ""
+        isProductDropdownOpen = false
+        errorMessage = null
+        return true
+    }
+
+    fun saveInvoice(onSaved: (Long) -> Unit) {
+        // Auto-add pending draft item if user filled it and directly tapped Save/Print/Share
+        if (draftDescription.isNotBlank()) {
+            if (!addDraftItem()) return
+        }
+        if (lineItems.isEmpty()) {
+            errorMessage = "Please add at least one item"
+            return
+        }
+        if (lineItems.any { it.quantity <= 0.0 }) {
+            errorMessage = "Item quantity must be greater than zero"
+            return
+        }
+
+        val paidRupees = paidAmountText.toDoubleOrNull() ?: 0.0
+        val paidPaise = (paidRupees * 100).toLong().coerceIn(0, totalAmountPaise)
+
+        val status = when {
+            paidPaise >= totalAmountPaise && totalAmountPaise > 0 -> "PAID"
+            paidPaise > 0 -> "PARTIAL"
+            else -> "UNPAID"
+        }
+
+        val billCreatedAtEpochMs = when (billDateOption) {
+            "ORIGINAL" -> editingInvoice?.createdAtEpochMs ?: System.currentTimeMillis()
+            "YESTERDAY" -> {
+                val cal = Calendar.getInstance()
+                cal.add(Calendar.DAY_OF_YEAR, -1)
+                cal.timeInMillis
+            }
+            else -> System.currentTimeMillis()
+        }
+
+        val invoice = if (isEditing) {
+            editingInvoice!!.copy(
+                customerId = selectedCustomerId,
+                createdAtEpochMs = billCreatedAtEpochMs,
+                subtotalPaise = subtotalPaise,
+                discountPaise = discountPaise,
+                previousBalancePaise = appliedPreviousBalancePaise,
+                totalPaise = totalAmountPaise,
+                paidPaise = paidPaise,
+                status = status,
+                notes = notes.trim()
+            )
+        } else {
+            InvoiceEntity(
+                businessId = businessId,
+                invoiceNumber = invoiceNumber.trim(),
+                customerId = selectedCustomerId,
+                createdAtEpochMs = billCreatedAtEpochMs,
+                placeOfSupplyStateCode = "",
+                isInterState = false,
+                subtotalPaise = subtotalPaise,
+                cgstPaise = 0L,
+                sgstPaise = 0L,
+                igstPaise = 0L,
+                discountPaise = discountPaise,
+                previousBalancePaise = appliedPreviousBalancePaise,
+                totalPaise = totalAmountPaise,
+                paidPaise = paidPaise,
+                status = status,
+                notes = notes.trim()
+            )
+        }
+
+        val dbLines = lineItems.map { item ->
+            InvoiceLineEntity(
+                invoiceId = editingInvoice?.id ?: 0L,
+                businessId = businessId,
+                productId = item.product?.id,
+                description = item.description,
+                quantity = item.quantity,
+                unitPricePaise = item.unitPricePaise,
+                unit = item.unit.ifBlank { "pcs" },
+                gstRatePercent = 0.0,
+                taxableValuePaise = item.lineTotalPaise,
+                taxPaise = 0L,
+                lineTotalPaise = item.lineTotalPaise
+            )
+        }
+
+        coroutineScope.launch {
+            if (isEditing) {
+                dao.updateInvoiceWithLines(invoice = invoice, lines = dbLines)
+                onSaved(invoice.id)
+            } else {
+                val newInvoiceId = dao.createInvoiceWithLines(
+                    invoice = invoice,
+                    lines = dbLines,
+                    decrementStock = true,
+                    recordCashbook = true
+                )
+                onSaved(newInvoiceId)
+            }
+        }
+    }
+
+    val primaryBlue = Color(0xFF0E5A9A)
+    val summaryTint = Color(0xFFE9EFF6)
+    val rowTint = Color(0xFFF0F4F8)
+
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = BillProTheme.colors.secondaryBackground
+        color = Color.White
     ) {
-        Scaffold(
-            topBar = {
-                Surface(
-                    color = Color.White,
-                    shadowElevation = 3.dp,
-                    modifier = Modifier.fillMaxWidth()
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 760.dp)
+            ) {
+                // 1. Clean Top Bar ("Invoice", invoice number, "AC" clear)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF191919))
+                        }
+                        Text(
+                            text = if (isEditing) "Edit Invoice" else "Invoice",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFF191919)
+                        )
+                        Surface(
+                            color = BillProTheme.colors.primaryYellow,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = invoiceNumber,
+                                color = Color(0xFF191919),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (!isEditing) {
+                            TextButton(
+                                onClick = {
+                                    lineItems.clear()
+                                    selectedCustomerId = null
+                                    customerSearchQuery = ""
+                                    draftProduct = null
+                                    draftDescription = ""
+                                    draftQtyText = "1"
+                                    draftUnit = "pcs"
+                                    draftRateText = ""
+                                    discountText = "0.00"
+                                    discountPercentText = "0.00"
+                                    manualPreviousBalanceText = "0"
+                                    includePreviousBalance = false
+                                    notes = ""
+                                    errorMessage = null
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text("AC", fontWeight = FontWeight.ExtraBold, fontSize = 14.sp, color = Color(0xFF191919))
+                            }
+                        }
+                    }
+                }
+
+                // 2. Customer Name Pill + Date Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = Color(0xFFF1F3F6),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .widthIn(max = 760.dp)
-                                .align(Alignment.Center),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .clickable { isCustomerDropdownOpen = true }
                         ) {
                             Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                IconButton(
-                                    onClick = onDismiss,
-                                    modifier = Modifier.size(36.dp)
-                                ) {
+                                Icon(
+                                    Icons.Default.PersonOutline,
+                                    contentDescription = null,
+                                    tint = if (selectedCustomer != null) primaryBlue else Color(0xFF7A869A),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                if (selectedCustomer != null) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = selectedCustomer.name,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF191919),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (selectedCustomer.phone.isNotBlank() || customerPastBalancePaise > 0) {
+                                            val sub = buildString {
+                                                if (selectedCustomer.phone.isNotBlank()) append(selectedCustomer.phone)
+                                                if (customerPastBalancePaise > 0) {
+                                                    if (isNotEmpty()) append(" • ")
+                                                    append("Due ₹" + String.format(Locale.ENGLISH, "%,.0f", customerPastBalancePaise / 100.0))
+                                                }
+                                            }
+                                            Text(sub, fontSize = 10.sp, color = Color(0xFF6B778C), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
                                     Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Close",
-                                        tint = BillProTheme.colors.primaryText
+                                        Icons.Default.Close,
+                                        contentDescription = "Clear customer",
+                                        tint = Color(0xFF6B778C),
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable {
+                                                hasUserChangedCustomerInEdit = true
+                                                selectedCustomerId = null
+                                                customerSearchQuery = ""
+                                            }
                                     )
+                                } else {
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (customerSearchQuery.isEmpty()) {
+                                            Text(
+                                                text = "Customer Name",
+                                                color = Color(0xFF8C96A5),
+                                                fontSize = 14.sp
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = customerSearchQuery,
+                                            onValueChange = {
+                                                customerSearchQuery = it
+                                                isCustomerDropdownOpen = true
+                                            },
+                                            singleLine = true,
+                                            textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF191919), fontWeight = FontWeight.Medium),
+                                            cursorBrush = SolidColor(primaryBlue),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 }
+                            }
+                        }
 
-                                Text(
-                                    text = if (isEditing) "Edit Bill" else "Create New Bill",
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = BillProTheme.colors.primaryText
+                        DropdownMenu(
+                            expanded = isCustomerDropdownOpen && selectedCustomer == null,
+                            onDismissRequest = { isCustomerDropdownOpen = false },
+                            modifier = Modifier.widthIn(min = 240.dp, max = 340.dp)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Walk-in / Cash", fontWeight = FontWeight.Bold, fontSize = 13.sp) },
+                                leadingIcon = { Icon(Icons.Default.PersonOutline, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    hasUserChangedCustomerInEdit = true
+                                    selectedCustomerId = null
+                                    customerSearchQuery = ""
+                                    isCustomerDropdownOpen = false
+                                }
+                            )
+                            filteredCustomers.forEach { cust ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(cust.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                            if (cust.phone.isNotBlank()) {
+                                                Text(cust.phone, fontSize = 11.sp, color = Color(0xFF666666))
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        hasUserChangedCustomerInEdit = true
+                                        selectedCustomerId = cust.id
+                                        customerSearchQuery = ""
+                                        isCustomerDropdownOpen = false
+                                    }
                                 )
                             }
+                        }
+                    }
 
-                            Surface(
-                                color = BillProTheme.colors.primaryYellow,
-                                shape = RoundedCornerShape(8.dp)
+                    // Date selector on right (e.g. 03-Dec-26)
+                    Box {
+                        val formattedDate = remember(billDateOption, editingInvoice?.createdAtEpochMs) {
+                            val date = if (billDateOption == "ORIGINAL" && editingInvoice != null) {
+                                Date(editingInvoice.createdAtEpochMs)
+                            } else {
+                                val cal = Calendar.getInstance()
+                                if (billDateOption == "YESTERDAY") cal.add(Calendar.DAY_OF_YEAR, -1)
+                                cal.time
+                            }
+                            SimpleDateFormat("dd-MMM-yy", Locale.ENGLISH).format(date)
+                        }
+                        Text(
+                            text = formattedDate,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF191919),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { isDateMenuOpen = true }
+                                .padding(horizontal = 6.dp, vertical = 6.dp)
+                        )
+                        DropdownMenu(
+                            expanded = isDateMenuOpen,
+                            onDismissRequest = { isDateMenuOpen = false }
+                        ) {
+                            if (isEditing) {
+                                DropdownMenuItem(
+                                    text = { Text("Original Date") },
+                                    onClick = { billDateOption = "ORIGINAL"; isDateMenuOpen = false }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Today") },
+                                onClick = { billDateOption = "TODAY"; isDateMenuOpen = false }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Yesterday") },
+                                onClick = { billDateOption = "YESTERDAY"; isDateMenuOpen = false }
+                            )
+                        }
+                    }
+                }
+
+                if (errorMessage != null) {
+                    Surface(
+                        color = Color(0xFFFFEBEE),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(errorMessage!!, color = Color(0xFFB71C1C), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Icon(Icons.Default.Close, contentDescription = null, tint = Color(0xFFB71C1C), modifier = Modifier.size(14.dp).clickable { errorMessage = null })
+                        }
+                    }
+                }
+
+                // 3. Fast Inline Item Entry Row (matches reference image)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // Item Description line
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "${lineItems.size + 1}.",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF191919)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                    if (draftDescription.isEmpty()) {
+                                        Text("Item Description", color = Color(0xFF9AA3B2), fontSize = 15.sp)
+                                    }
+                                    BasicTextField(
+                                        value = draftDescription,
+                                        onValueChange = {
+                                            draftDescription = it
+                                            draftProduct = null
+                                            isProductDropdownOpen = it.isNotBlank()
+                                        },
+                                        singleLine = true,
+                                        textStyle = TextStyle(fontSize = 15.sp, color = Color(0xFF191919), fontWeight = FontWeight.Medium),
+                                        cursorBrush = SolidColor(primaryBlue),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                HorizontalDivider(thickness = 1.5.dp, color = primaryBlue)
+                            }
+                            if (draftDescription.isNotBlank()) {
+                                IconButton(
+                                    onClick = {
+                                        draftDescription = ""
+                                        draftProduct = null
+                                        draftRateText = ""
+                                        isProductDropdownOpen = false
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.RemoveCircleOutline, contentDescription = "Clear item", tint = Color(0xFF6B778C), modifier = Modifier.size(20.dp))
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = { isCatalogDialogOpen = true },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.Inventory2, contentDescription = "Browse Catalog", tint = primaryBlue, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = isProductDropdownOpen && filteredProducts.isNotEmpty(),
+                            onDismissRequest = { isProductDropdownOpen = false },
+                            modifier = Modifier.widthIn(min = 260.dp, max = 360.dp)
+                        ) {
+                            filteredProducts.forEach { prod ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(prod.name, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                                val stockTxt = if (prod.stockQuantity % 1.0 == 0.0) prod.stockQuantity.toInt().toString() else "%.2f".format(Locale.ENGLISH, prod.stockQuantity)
+                                                Text("Stock: $stockTxt ${prod.unit}", fontSize = 11.sp, color = Color(0xFF666666))
+                                            }
+                                            Text(
+                                                "₹" + String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0),
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                                color = primaryBlue
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        draftProduct = prod
+                                        draftDescription = prod.name
+                                        draftUnit = prod.unit.ifBlank { "pcs" }
+                                        draftRateText = if (prod.salePricePaise % 100L == 0L) (prod.salePricePaise / 100L).toString() else String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0)
+                                        if (draftQtyText.isBlank()) draftQtyText = "1"
+                                        isProductDropdownOpen = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // Qty | Unit | Rate | + Add Row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        // Qty
+                        Column(modifier = Modifier.weight(0.85f)) {
+                            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                if (draftQtyText.isEmpty()) {
+                                    Text("Qty", color = Color(0xFF9AA3B2), fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                                }
+                                BasicTextField(
+                                    value = draftQtyText,
+                                    onValueChange = { if (it.isEmpty() || it.matches(Regex("""^\d*\.?\d*$"""))) draftQtyText = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF191919), fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
+                                    cursorBrush = SolidColor(primaryBlue),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            HorizontalDivider(thickness = 1.dp, color = Color(0xFF8C96A5))
+                        }
+
+                        // Unit Dropdown
+                        Box {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { isUnitMenuOpen = true }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp)
                             ) {
                                 Text(
-                                    text = invoiceNumber,
+                                    text = draftUnit.replaceFirstChar { it.uppercase() },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF191919)
+                                )
+                                Icon(Icons.Default.ArrowDropDown, contentDescription = "Select Unit", tint = Color(0xFF42526E), modifier = Modifier.size(18.dp))
+                            }
+                            DropdownMenu(expanded = isUnitMenuOpen, onDismissRequest = { isUnitMenuOpen = false }) {
+                                unitOptions.forEach { u ->
+                                    DropdownMenuItem(
+                                        text = { Text(u, fontWeight = if (u == draftUnit) FontWeight.Bold else FontWeight.Normal) },
+                                        onClick = { draftUnit = u; isUnitMenuOpen = false }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Rate
+                        Column(modifier = Modifier.weight(1.1f)) {
+                            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                if (draftRateText.isEmpty()) {
+                                    Text("Rate", color = Color(0xFF9AA3B2), fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                                }
+                                BasicTextField(
+                                    value = draftRateText,
+                                    onValueChange = { if (it.isEmpty() || it.matches(Regex("""^\d*\.?\d*$"""))) draftRateText = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF191919), fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(onDone = { addDraftItem() }),
+                                    cursorBrush = SolidColor(primaryBlue),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            HorizontalDivider(thickness = 1.dp, color = Color(0xFF8C96A5))
+                        }
+
+                        // + Add Button
+                        Button(
+                            onClick = { addDraftItem() },
+                            colors = ButtonDefaults.buttonColors(containerColor = BillProTheme.colors.primaryYellow, contentColor = Color(0xFF191919)),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Add Item", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text("Add", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                // 4. Added Items Compact List (like: 1. Pencil  10 Pck  ₹80  ₹800.00)
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    if (lineItems.isEmpty()) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 32.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Type item name above and tap + Add",
+                                    color = Color(0xFF9AA3B2),
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    } else {
+                        itemsIndexed(lineItems) { index, item ->
+                            val qtyStr = if (item.quantity % 1.0 == 0.0) item.quantity.toInt().toString() else "%.2f".format(Locale.ENGLISH, item.quantity)
+                            val rateStr = if (item.unitPricePaise % 100L == 0L) (item.unitPricePaise / 100L).toString() else String.format(Locale.ENGLISH, "%.2f", item.unitPricePaise / 100.0)
+                            val totalStr = String.format(Locale.ENGLISH, "%.2f", item.lineTotalPaise / 100.0)
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (index % 2 == 0) rowTint else Color.White)
+                                    .clickable {
+                                        // Tap row to load back into editor for quick modification
+                                        draftProduct = item.product
+                                        draftDescription = item.description
+                                        draftQtyText = qtyStr
+                                        draftUnit = item.unit
+                                        draftRateText = rateStr
+                                        lineItems.removeAt(index)
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${index + 1}.",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
                                     color = Color(0xFF191919),
+                                    modifier = Modifier.width(24.dp)
+                                )
+                                Text(
+                                    text = item.description,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF191919),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 6.dp)
+                                )
+                                Text(
+                                    text = "$qtyStr ${item.unit}",
+                                    fontSize = 13.sp,
+                                    color = Color(0xFF344563),
+                                    modifier = Modifier.padding(end = 10.dp)
+                                )
+                                Text(
+                                    text = "₹$rateStr",
+                                    fontSize = 13.sp,
+                                    color = Color(0xFF344563),
+                                    modifier = Modifier.padding(end = 10.dp)
+                                )
+                                Text(
+                                    text = "₹$totalStr",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF191919)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Remove",
+                                    tint = Color(0xFF9AA3B2),
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable { lineItems.removeAt(index) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 5. Compact Summary Card + 6. Save / Share / Print Bar
+                Surface(
+                    color = summaryTint,
+                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        // Sub total
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Sub total", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF191919))
+                            Text("₹" + String.format(Locale.ENGLISH, "%.2f", subtotalPaise / 100.0), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFF191919))
+                        }
+
+                        // Previous Balance (Compact inline toggle + manual input)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Prev. Balance", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Color(0xFF344563))
+                                if (customerPastBalancePaise > 0) {
+                                    Text(
+                                        "(Due: ₹" + String.format(Locale.ENGLISH, "%,.0f", customerPastBalancePaise / 100.0) + ")",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFFD97706),
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("₹", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF344563))
+                                Column(modifier = Modifier.width(72.dp)) {
+                                    BasicTextField(
+                                        value = manualPreviousBalanceText,
+                                        onValueChange = { input ->
+                                            if (input.isEmpty() || input.matches(Regex("""^\d*\.?\d*$"""))) {
+                                                manualPreviousBalanceText = input
+                                                val num = input.toDoubleOrNull() ?: 0.0
+                                                includePreviousBalance = num > 0
+                                            }
+                                        },
+                                        singleLine = true,
+                                        textStyle = TextStyle(fontSize = 13.sp, color = Color(0xFF191919), fontWeight = FontWeight.Bold, textAlign = TextAlign.End),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        cursorBrush = SolidColor(primaryBlue),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    HorizontalDivider(thickness = 1.dp, color = Color(0xFF9AA3B2))
+                                }
+                                Checkbox(
+                                    checked = includePreviousBalance,
+                                    onCheckedChange = { checked ->
+                                        includePreviousBalance = checked
+                                        if (checked && (manualPreviousBalanceText.isBlank() || manualPreviousBalanceText == "0") && customerPastBalancePaise > 0) {
+                                            manualPreviousBalanceText = if (customerPastBalancePaise % 100 == 0L) (customerPastBalancePaise / 100).toString() else String.format(Locale.ENGLISH, "%.2f", customerPastBalancePaise / 100.0)
+                                        }
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        // Discount (% and ₹)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Discount", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Color(0xFF344563))
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Column(modifier = Modifier.width(52.dp)) {
+                                    BasicTextField(
+                                        value = discountPercentText,
+                                        onValueChange = { input ->
+                                            if (input.isEmpty() || input.matches(Regex("""^\d*\.?\d*$"""))) {
+                                                discountPercentText = input
+                                                val pct = input.toDoubleOrNull() ?: 0.0
+                                                val rupeeDisc = (subtotalPaise / 100.0) * (pct / 100.0)
+                                                discountText = String.format(Locale.ENGLISH, "%.2f", rupeeDisc)
+                                            }
+                                        },
+                                        singleLine = true,
+                                        textStyle = TextStyle(fontSize = 13.sp, color = Color(0xFF6B778C), textAlign = TextAlign.End),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        cursorBrush = SolidColor(primaryBlue),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    HorizontalDivider(thickness = 1.dp, color = Color(0xFF9AA3B2))
+                                }
+                                Text("%", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFF191919))
+                                Spacer(Modifier.width(4.dp))
+                                Text("₹", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFF191919))
+                                Column(modifier = Modifier.width(68.dp)) {
+                                    BasicTextField(
+                                        value = discountText,
+                                        onValueChange = { input ->
+                                            if (input.isEmpty() || input.matches(Regex("""^\d*\.?\d*$"""))) {
+                                                discountText = input
+                                                val r = input.toDoubleOrNull() ?: 0.0
+                                                val pct = if (subtotalPaise > 0) (r / (subtotalPaise / 100.0)) * 100.0 else 0.0
+                                                discountPercentText = String.format(Locale.ENGLISH, "%.2f", pct)
+                                            }
+                                        },
+                                        singleLine = true,
+                                        textStyle = TextStyle(fontSize = 13.sp, color = Color(0xFF191919), fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        cursorBrush = SolidColor(primaryBlue),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    HorizontalDivider(thickness = 1.dp, color = Color(0xFF9AA3B2))
+                                }
+                            }
+                        }
+
+                        // Optional Notes toggle/input
+                        if (isNoteEditorVisible) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("Note", fontSize = 12.sp, color = Color(0xFF344563))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    BasicTextField(
+                                        value = notes,
+                                        onValueChange = { notes = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(fontSize = 12.sp, color = Color(0xFF191919)),
+                                        cursorBrush = SolidColor(primaryBlue),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    HorizontalDivider(thickness = 1.dp, color = Color(0xFF9AA3B2))
+                                }
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Hide note",
+                                    tint = Color(0xFF6B778C),
+                                    modifier = Modifier.size(14.dp).clickable { isNoteEditorVisible = false; notes = "" }
+                                )
+                            }
+                        }
+
+                        // Total + Cash / Credit Toggle
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Total", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = Color(0xFF191919))
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color.White
+                                ) {
+                                    Row(modifier = Modifier.padding(2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        listOf("Cash", "UPI", "Credit").forEach { mode ->
+                                            val selected = paymentMode == mode
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = if (selected) primaryBlue else Color.Transparent,
+                                                modifier = Modifier.clickable {
+                                                    paymentMode = mode
+                                                    if (mode == "Credit") {
+                                                        paidAmountText = "0.00"
+                                                    } else {
+                                                        paidAmountText = String.format(Locale.ENGLISH, "%.2f", totalAmountPaise / 100.0)
+                                                    }
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = mode,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (selected) Color.White else Color(0xFF6B778C),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!isNoteEditorVisible) {
+                                    Text(
+                                        text = "+ Note",
+                                        fontSize = 11.sp,
+                                        color = primaryBlue,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.clickable { isNoteEditorVisible = true }
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "₹" + String.format(Locale.ENGLISH, "%.2f", totalAmountPaise / 100.0),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = primaryBlue
+                            )
+                        }
+
+                        // Compact Paid Amount row when Credit or Partial payment
+                        if (paymentMode == "Credit" || isEditing) {
+                            val paidVal = ((paidAmountText.toDoubleOrNull() ?: 0.0) * 100).toLong().coerceIn(0, totalAmountPaise)
+                            val remVal = (totalAmountPaise - paidVal).coerceAtLeast(0L)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Paid ₹", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF344563))
+                                    Column(modifier = Modifier.width(80.dp)) {
+                                        BasicTextField(
+                                            value = paidAmountText,
+                                            onValueChange = { if (it.isEmpty() || it.matches(Regex("""^\d*\.?\d*$"""))) paidAmountText = it },
+                                            singleLine = true,
+                                            textStyle = TextStyle(fontSize = 13.sp, color = Color(0xFF191919), fontWeight = FontWeight.Bold, textAlign = TextAlign.End),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            cursorBrush = SolidColor(primaryBlue),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        HorizontalDivider(thickness = 1.dp, color = primaryBlue)
+                                    }
+                                }
+                                Text(
+                                    text = "Balance Due: ₹" + String.format(Locale.ENGLISH, "%.2f", remVal / 100.0),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    color = if (remVal > 0) Color(0xFFD97706) else Color(0xFF24A36A)
                                 )
+                            }
+                        }
+
+                        Spacer(Modifier.height(2.dp))
+
+                        // 6. Save | Share | Print Pill Buttons
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = { saveInvoice(onInvoiceCreated) },
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue, contentColor = Color.White),
+                                shape = RoundedCornerShape(24.dp),
+                                contentPadding = PaddingValues(vertical = 11.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(if (isEditing) "Update" else "Save", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+
+                            Button(
+                                onClick = { saveInvoice(onInvoiceCreatedAndShare) },
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue, contentColor = Color.White),
+                                shape = RoundedCornerShape(24.dp),
+                                contentPadding = PaddingValues(vertical = 11.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Share", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+
+                            Button(
+                                onClick = { saveInvoice(onInvoiceCreatedAndPrint) },
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryBlue, contentColor = Color.White),
+                                shape = RoundedCornerShape(24.dp),
+                                contentPadding = PaddingValues(vertical = 11.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Print", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional Catalog Picker Dialog
+    if (isCatalogDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { isCatalogDialogOpen = false },
+            title = { Text("Select Product", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (availableProducts.isEmpty()) {
+                        item { Text("No products in inventory yet.", color = BillProTheme.colors.muted, fontSize = 13.sp) }
+                    } else {
+                        items(availableProducts) { prod ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFF7F8FA),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        draftProduct = prod
+                                        draftDescription = prod.name
+                                        draftUnit = prod.unit.ifBlank { "pcs" }
+                                        draftRateText = if (prod.salePricePaise % 100L == 0L) (prod.salePricePaise / 100L).toString() else String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0)
+                                        if (draftQtyText.isBlank()) draftQtyText = "1"
+                                        isCatalogDialogOpen = false
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(prod.name, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        val sTxt = if (prod.stockQuantity % 1.0 == 0.0) prod.stockQuantity.toInt().toString() else "%.2f".format(Locale.ENGLISH, prod.stockQuantity)
+                                        Text("Stock: $sTxt ${prod.unit}", fontSize = 11.sp, color = Color(0xFF666666))
+                                    }
+                                    Text(
+                                        "₹" + String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0),
+                                        fontWeight = FontWeight.Bold,
+                                        color = primaryBlue
+                                    )
+                                }
                             }
                         }
                     }
                 }
             },
-            bottomBar = {
-                Surface(
-                    color = Color.White,
-                    shadowElevation = 10.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .widthIn(max = 760.dp)
-                                .align(Alignment.Center),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column {
-                                Text(
-                                    text = "Total Payable",
-                                    fontSize = 11.sp,
-                                    color = BillProTheme.colors.secondaryText
-                                )
-                                Text(
-                                    text = "₹" + String.format(Locale.ENGLISH, "%,.2f", totalAmountPaise / 100.0),
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = BillProTheme.colors.primaryText
-                                )
-                            }
-
-                            Button(
-                                onClick = {
-                                    if (lineItems.isEmpty()) {
-                                        errorMessage = "Please add at least one item to the invoice"
-                                        return@Button
-                                    }
-                                    if (lineItems.any { it.quantity <= 0.0 }) {
-                                        errorMessage = "Item quantity must be greater than zero"
-                                        return@Button
-                                    }
-
-                                    val paidRupees = paidAmountText.toDoubleOrNull() ?: 0.0
-                                    val paidPaise = (paidRupees * 100).toLong().coerceIn(0, totalAmountPaise)
-
-                                    val status = when {
-                                        paidPaise >= totalAmountPaise && totalAmountPaise > 0 -> "PAID"
-                                        paidPaise > 0 -> "PARTIAL"
-                                        else -> "UNPAID"
-                                    }
-
-                                    val billCreatedAtEpochMs = when (billDateOption) {
-                                        "ORIGINAL" -> editingInvoice?.createdAtEpochMs ?: System.currentTimeMillis()
-                                        "YESTERDAY" -> {
-                                            val cal = Calendar.getInstance()
-                                            cal.add(Calendar.DAY_OF_YEAR, -1)
-                                            cal.timeInMillis
-                                        }
-                                        else -> System.currentTimeMillis()
-                                    }
-
-                                    val invoice = if (isEditing) {
-                                        editingInvoice!!.copy(
-                                            customerId = selectedCustomerId,
-                                            createdAtEpochMs = billCreatedAtEpochMs,
-                                            subtotalPaise = subtotalPaise,
-                                            discountPaise = discountPaise,
-                                            previousBalancePaise = appliedPreviousBalancePaise,
-                                            totalPaise = totalAmountPaise,
-                                            paidPaise = paidPaise,
-                                            status = status,
-                                            notes = notes.trim()
-                                        )
-                                    } else {
-                                        InvoiceEntity(
-                                            businessId = businessId,
-                                            invoiceNumber = invoiceNumber.trim(),
-                                            customerId = selectedCustomerId,
-                                            createdAtEpochMs = billCreatedAtEpochMs,
-                                            placeOfSupplyStateCode = "",
-                                            isInterState = false,
-                                            subtotalPaise = subtotalPaise,
-                                            cgstPaise = 0L,
-                                            sgstPaise = 0L,
-                                            igstPaise = 0L,
-                                            discountPaise = discountPaise,
-                                            previousBalancePaise = appliedPreviousBalancePaise,
-                                            totalPaise = totalAmountPaise,
-                                            paidPaise = paidPaise,
-                                            status = status,
-                                            notes = notes.trim()
-                                        )
-                                    }
-
-                                    val dbLines = lineItems.map { item ->
-                                        InvoiceLineEntity(
-                                            invoiceId = editingInvoice?.id ?: 0L,
-                                            businessId = businessId,
-                                            productId = item.product?.id,
-                                            description = item.description,
-                                            quantity = item.quantity,
-                                            unitPricePaise = item.unitPricePaise,
-                                            unit = item.unit.ifBlank { "pcs" },
-                                            gstRatePercent = 0.0,
-                                            taxableValuePaise = item.lineTotalPaise,
-                                            taxPaise = 0L,
-                                            lineTotalPaise = item.lineTotalPaise
-                                        )
-                                    }
-
-                                    coroutineScope.launch {
-                                        if (isEditing) {
-                                            dao.updateInvoiceWithLines(
-                                                invoice = invoice,
-                                                lines = dbLines
-                                            )
-                                            onInvoiceCreated(invoice.id)
-                                        } else {
-                                            val newInvoiceId = dao.createInvoiceWithLines(
-                                                invoice = invoice,
-                                                lines = dbLines,
-                                                decrementStock = true,
-                                                recordCashbook = true
-                                            )
-                                            onInvoiceCreated(newInvoiceId)
-                                        }
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = BillProTheme.colors.primaryYellow,
-                                    contentColor = Color(0xFF191919)
-                                ),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .padding(start = 16.dp)
-                            ) {
-                                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = if (isEditing) "Update Bill & Save" else "Generate Bill & Save",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.TopCenter
-            ) {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = 760.dp)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    if (errorMessage != null) {
-                        item {
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                color = Color(0xFFFFEBEE),
-                                shape = RoundedCornerShape(8.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFCDD2))
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Default.Error, contentDescription = null, tint = Color(0xFFD32F2F), modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(errorMessage!!, color = Color(0xFFB71C1C), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-
-                    // Bill Date Selector (Today / Yesterday)
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color.White,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text(
-                                        text = "BILL DATE",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = BillProTheme.colors.secondaryText,
-                                        letterSpacing = 1.sp
-                                    )
-                                    val formattedDate = remember(billDateOption, editingInvoice?.createdAtEpochMs) {
-                                        if (billDateOption == "ORIGINAL" && editingInvoice != null) {
-                                            SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(editingInvoice.createdAtEpochMs))
-                                        } else {
-                                            val cal = Calendar.getInstance()
-                                            if (billDateOption == "YESTERDAY") cal.add(Calendar.DAY_OF_YEAR, -1)
-                                            SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(cal.time)
-                                        }
-                                    }
-                                    Text(
-                                        text = formattedDate,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = BillProTheme.colors.primaryText
-                                    )
-                                }
-
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (isEditing) {
-                                        FilterChip(
-                                            selected = billDateOption == "ORIGINAL",
-                                            onClick = { billDateOption = "ORIGINAL" },
-                                            label = { Text("Original", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = BillProTheme.colors.primaryYellow,
-                                                selectedLabelColor = Color(0xFF191919),
-                                                containerColor = Color(0xFFF7F6F2),
-                                                labelColor = Color(0xFF555555)
-                                            )
-                                        )
-                                    }
-                                    FilterChip(
-                                        selected = billDateOption == "TODAY",
-                                        onClick = { billDateOption = "TODAY" },
-                                        label = { Text("Today", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = BillProTheme.colors.primaryYellow,
-                                            selectedLabelColor = Color(0xFF191919),
-                                            containerColor = Color(0xFFF7F6F2),
-                                            labelColor = Color(0xFF555555)
-                                        )
-                                    )
-                                    FilterChip(
-                                        selected = billDateOption == "YESTERDAY",
-                                        onClick = { billDateOption = "YESTERDAY" },
-                                        label = { Text("Yesterday", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = BillProTheme.colors.primaryYellow,
-                                            selectedLabelColor = Color(0xFF191919),
-                                            containerColor = Color(0xFFF7F6F2),
-                                            labelColor = Color(0xFF555555)
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // 1. Customer Section with Search Bar
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color.White,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Text(
-                                    text = "CUSTOMER",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = BillProTheme.colors.secondaryText,
-                                    letterSpacing = 1.sp
-                                )
-
-                                if (selectedCustomer != null) {
-                                    // Selected Customer Card
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = Color(0xFFFFF9E6),
-                                        border = androidx.compose.foundation.BorderStroke(1.dp, BillProTheme.colors.primaryYellow),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(12.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                modifier = Modifier.weight(1f)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(36.dp)
-                                                        .background(Color(0xFFFFC928), CircleShape),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.Person,
-                                                        contentDescription = null,
-                                                        tint = Color(0xFF191919),
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
-                                                Column {
-                                                    Text(
-                                                        text = selectedCustomer.name,
-                                                        fontSize = 14.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = Color(0xFF191919)
-                                                    )
-                                                    if (selectedCustomer.phone.isNotBlank()) {
-                                                        Text(
-                                                            text = selectedCustomer.phone,
-                                                            fontSize = 11.sp,
-                                                            color = Color(0xFF666666)
-                                                        )
-                                                    }
-                                                    if (customerPastBalancePaise > 0) {
-                                                        Text(
-                                                            text = "Past Dues: ₹" + String.format(Locale.ENGLISH, "%,.2f", customerPastBalancePaise / 100.0),
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            color = Color(0xFFE99A28)
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            TextButton(onClick = {
-                                                hasUserChangedCustomerInEdit = true
-                                                selectedCustomerId = null
-                                            }) {
-                                                Text("Change", color = Color(0xFF191919), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Customer Search Bar
-                                    OutlinedTextField(
-                                        value = customerSearchQuery,
-                                        onValueChange = { customerSearchQuery = it },
-                                        placeholder = { Text("Search customer by name or phone...", fontSize = 13.sp) },
-                                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Color(0xFF888888)) },
-                                        trailingIcon = {
-                                            if (customerSearchQuery.isNotBlank()) {
-                                                IconButton(onClick = { customerSearchQuery = "" }) {
-                                                    Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color(0xFF888888))
-                                                }
-                                            }
-                                        },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-
-                                    // Quick Customer Options Chips
-                                    LazyRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        item {
-                                            FilterChip(
-                                                selected = selectedCustomerId == null,
-                                                onClick = {
-                                                    hasUserChangedCustomerInEdit = true
-                                                    selectedCustomerId = null
-                                                },
-                                                label = { Text("Walk-in / Cash", fontWeight = FontWeight.SemiBold) },
-                                                leadingIcon = { Icon(Icons.Default.PersonOutline, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                                            )
-                                        }
-
-                                        items(filteredCustomers) { cust ->
-                                            FilterChip(
-                                                selected = selectedCustomerId == cust.id,
-                                                onClick = {
-                                                    hasUserChangedCustomerInEdit = true
-                                                    selectedCustomerId = cust.id
-                                                    customerSearchQuery = ""
-                                                },
-                                                label = { Text(cust.name) }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. Product Search & Add Section
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color.White,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "ADD ITEMS / PRODUCTS",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = BillProTheme.colors.secondaryText,
-                                        letterSpacing = 1.sp
-                                    )
-
-                                    TextButton(
-                                        onClick = { isBrowseCatalogOpen = !isBrowseCatalogOpen },
-                                        contentPadding = PaddingValues(0.dp)
-                                    ) {
-                                        Icon(
-                                            if (isBrowseCatalogOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            if (isBrowseCatalogOpen) "Hide Catalog" else "Browse Catalog (${availableProducts.size})",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-
-                                // Search Bar for Items
-                                OutlinedTextField(
-                                    value = productSearchQuery,
-                                    onValueChange = { productSearchQuery = it },
-                                    placeholder = { Text("Search item by name, barcode or SKU...", fontSize = 13.sp) },
-                                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Color(0xFF888888)) },
-                                    trailingIcon = {
-                                        if (productSearchQuery.isNotBlank()) {
-                                            IconButton(onClick = { productSearchQuery = "" }) {
-                                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color(0xFF888888))
-                                            }
-                                        }
-                                    },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-
-                                // Product search results or browse list
-                                val productsToShow = if (productSearchQuery.isNotBlank()) {
-                                    filteredProducts
-                                } else if (isBrowseCatalogOpen) {
-                                    availableProducts
-                                } else {
-                                    emptyList()
-                                }
-
-                                if (productsToShow.isNotEmpty()) {
-                                    Column(
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        productsToShow.take(8).forEach { prod ->
-                                            Surface(
-                                                shape = RoundedCornerShape(8.dp),
-                                                color = Color(0xFFF9F9F8),
-                                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clickable {
-                                                            val existingIndex = lineItems.indexOfFirst { it.product?.id == prod.id }
-                                                            if (existingIndex >= 0) {
-                                                                val existing = lineItems[existingIndex]
-                                                                val newQ = existing.quantity + 1.0
-                                                                lineItems[existingIndex] = existing.copy(
-                                                                    quantity = newQ,
-                                                                    quantityText = if (newQ % 1.0 == 0.0) newQ.toInt().toString() else "%.2f".format(Locale.ENGLISH, newQ)
-                                                                )
-                                                            } else {
-                                                                lineItems.add(
-                                                                    DraftLineItem(
-                                                                        product = prod,
-                                                                        description = prod.name,
-                                                                        quantity = 1.0,
-                                                                        unitPricePaise = prod.salePricePaise,
-                                                                        unit = prod.unit.ifBlank { "pcs" },
-                                                                        quantityText = "1"
-                                                                    )
-                                                                )
-                                                            }
-                                                        }
-                                                        .padding(10.dp),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(prod.name, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFF191919))
-                                                        Text(
-                                                            "Stock: ${prod.stockQuantity} ${prod.unit} • ₹${String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0)}",
-                                                            fontSize = 11.sp,
-                                                            color = Color(0xFF666666)
-                                                        )
-                                                    }
-
-                                                    FilledTonalButton(
-                                                        onClick = {
-                                                            val existingIndex = lineItems.indexOfFirst { it.product?.id == prod.id }
-                                                            if (existingIndex >= 0) {
-                                                                val existing = lineItems[existingIndex]
-                                                                val newQ = existing.quantity + 1.0
-                                                                lineItems[existingIndex] = existing.copy(
-                                                                    quantity = newQ,
-                                                                    quantityText = if (newQ % 1.0 == 0.0) newQ.toInt().toString() else "%.2f".format(Locale.ENGLISH, newQ)
-                                                                )
-                                                            } else {
-                                                                lineItems.add(
-                                                                    DraftLineItem(
-                                                                        product = prod,
-                                                                        description = prod.name,
-                                                                        quantity = 1.0,
-                                                                        unitPricePaise = prod.salePricePaise,
-                                                                        unit = prod.unit.ifBlank { "pcs" },
-                                                                        quantityText = "1"
-                                                                    )
-                                                                )
-                                                            }
-                                                        },
-                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                                        shape = RoundedCornerShape(8.dp)
-                                                    ) {
-                                                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
-                                                        Spacer(Modifier.width(4.dp))
-                                                        Text("Add", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. Bill Items Section with Direct Unit Input Box
-                    item {
-                        Text(
-                            text = "BILL ITEMS (${lineItems.size})",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = BillProTheme.colors.secondaryText,
-                            letterSpacing = 1.sp
-                        )
-                    }
-
-                    if (lineItems.isEmpty()) {
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = Color.White,
-                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 24.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "No items added yet. Search items above to add to bill.",
-                                        fontSize = 12.sp,
-                                        color = Color(0xFF888888)
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        items(lineItems.size) { index ->
-                            val item = lineItems[index]
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = Color.White,
-                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    // Header: Serial Number (#), Item Description & Delete Button
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.weight(1f),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Surface(
-                                                color = Color(0xFFFFF9E6),
-                                                shape = RoundedCornerShape(6.dp),
-                                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFC928))
-                                            ) {
-                                                Text(
-                                                    text = "#${index + 1}",
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                    color = Color(0xFF191919),
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                )
-                                            }
-                                            Text(
-                                                text = item.description,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color(0xFF191919),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-
-                                        IconButton(
-                                            onClick = { lineItems.removeAt(index) },
-                                            modifier = Modifier.size(28.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Default.DeleteOutline,
-                                                contentDescription = "Remove Item",
-                                                tint = Color(0xFFE34B4B),
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-
-                                    // Editable Inputs: Rate (₹) & Units (Qty) side-by-side, plus line total
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        // Editable Rate (₹)
-                                        OutlinedTextField(
-                                            value = item.rateText,
-                                            onValueChange = { newRateStr ->
-                                                val filtered = newRateStr.filter { it.isDigit() || it == '.' }
-                                                val rateRupees = filtered.toDoubleOrNull() ?: 0.0
-                                                val ratePaise = (rateRupees * 100).toLong().coerceAtLeast(0L)
-                                                lineItems[index] = item.copy(
-                                                    unitPricePaise = ratePaise,
-                                                    rateText = filtered
-                                                )
-                                            },
-                                            label = { Text("Rate (₹)", fontSize = 11.sp) },
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                            singleLine = true,
-                                            modifier = Modifier.weight(1.1f),
-                                            textStyle = LocalTextStyle.current.copy(
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 13.sp
-                                            ),
-                                            shape = RoundedCornerShape(8.dp)
-                                        )
-
-                                        // Editable Units / Quantity
-                                        OutlinedTextField(
-                                            value = item.quantityText,
-                                            onValueChange = { newQStr ->
-                                                val filtered = newQStr.filter { it.isDigit() || it == '.' }
-                                                val parsedQ = filtered.toDoubleOrNull() ?: 0.0
-                                                lineItems[index] = item.copy(
-                                                    quantity = parsedQ,
-                                                    quantityText = filtered
-                                                )
-                                            },
-                                            label = { Text("Qty (${item.unit})", fontSize = 11.sp) },
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                            singleLine = true,
-                                            modifier = Modifier.weight(1.1f),
-                                            textStyle = LocalTextStyle.current.copy(
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 13.sp
-                                            ),
-                                            shape = RoundedCornerShape(8.dp)
-                                        )
-
-                                        // Line Total
-                                        Column(
-                                            horizontalAlignment = Alignment.End,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .padding(start = 2.dp)
-                                        ) {
-                                            Text(
-                                                text = "Total",
-                                                fontSize = 10.sp,
-                                                color = Color(0xFF888888),
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                            Text(
-                                                text = "₹" + String.format(Locale.ENGLISH, "%,.2f", item.lineTotalPaise / 100.0),
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                color = Color(0xFF191919),
-                                                maxLines = 1,
-                                                softWrap = false
-                                            )
-                                        }
-                                    }
-
-                                    // Quick Unit Selector Chips for this line item (kg, ltr, pcs, etc.)
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text("Unit:", fontSize = 10.sp, color = Color(0xFF888888), fontWeight = FontWeight.Bold)
-                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            listOf("pcs", "kg", "ltr", "gm", "ml", "box", "pack", "mtr").forEach { u ->
-                                                item {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(6.dp),
-                                                        color = if (item.unit.equals(u, ignoreCase = true)) Color(0xFFFFC928) else Color(0xFFF2F0E8),
-                                                        modifier = Modifier.clickable {
-                                                            lineItems[index] = item.copy(unit = u)
-                                                        }
-                                                    ) {
-                                                        Text(
-                                                            text = u,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = if (item.unit.equals(u, ignoreCase = true)) Color(0xFF191919) else Color(0xFF666666),
-                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 4. Customer Previous Balance (Auto-Calculated + Manual Entry/Override)
-                    item {
-                        Surface(
-                            color = BillProTheme.colors.cardBackground,
-                            shape = RoundedCornerShape(12.dp),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, BillProTheme.colors.cardBorder),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Icon(
-                                                Icons.Default.AccountBalanceWallet,
-                                                contentDescription = null,
-                                                tint = if (includePreviousBalance && appliedPreviousBalancePaise > 0) Color(0xFFE99A28) else BillProTheme.colors.textSecondary,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Text("Previous Balance", color = BillProTheme.colors.text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                        if (selectedCustomer != null) {
-                                            if (customerPastBalancePaise > 0) {
-                                                Text(
-                                                    "System Outstanding: ₹" + String.format(Locale.ENGLISH, "%,.2f", customerPastBalancePaise / 100.0),
-                                                    color = Color(0xFFE99A28),
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                            } else {
-                                                Text("Customer has no past dues (₹0.00)", color = BillProTheme.colors.muted, fontSize = 11.sp)
-                                            }
-                                        } else {
-                                            Text("Walk-in / Cash (Manual balance optional)", color = BillProTheme.colors.muted, fontSize = 11.sp)
-                                        }
-                                    }
-
-                                    Switch(
-                                        checked = includePreviousBalance,
-                                        onCheckedChange = { checked ->
-                                            includePreviousBalance = checked
-                                            if (checked && (manualPreviousBalanceText.isBlank() || manualPreviousBalanceText == "0")) {
-                                                if (customerPastBalancePaise > 0) {
-                                                    manualPreviousBalanceText = if (customerPastBalancePaise % 100 == 0L) (customerPastBalancePaise / 100).toString() else String.format(Locale.ENGLISH, "%.2f", customerPastBalancePaise / 100.0)
-                                                }
-                                            }
-                                        },
-                                        colors = SwitchDefaults.colors(
-                                            checkedThumbColor = Color(0xFF191919),
-                                            checkedTrackColor = BillProTheme.colors.accent
-                                        )
-                                    )
-                                }
-
-                                // Editable Previous Balance Input Field
-                                OutlinedTextField(
-                                    value = manualPreviousBalanceText,
-                                    onValueChange = { input ->
-                                        if (input.isEmpty() || input.matches(Regex("""^\d*\.?\d*$"""))) {
-                                            manualPreviousBalanceText = input
-                                            isManualBalanceOverridden = true
-                                            val num = input.toDoubleOrNull() ?: 0.0
-                                            if (num > 0 && !includePreviousBalance) {
-                                                includePreviousBalance = true
-                                            }
-                                        }
-                                    },
-                                    label = { Text("Previous Balance Amount (₹)", fontSize = 12.sp) },
-                                    leadingIcon = {
-                                        Text("₹", color = BillProTheme.colors.textSecondary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                    },
-                                    trailingIcon = {
-                                        if (manualPreviousBalanceText.isNotBlank() && manualPreviousBalanceText != "0") {
-                                            IconButton(onClick = {
-                                                manualPreviousBalanceText = "0"
-                                                isManualBalanceOverridden = true
-                                                includePreviousBalance = false
-                                            }) {
-                                                Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
-                                            }
-                                        }
-                                    },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = BillProTheme.colors.accent,
-                                        unfocusedBorderColor = BillProTheme.colors.cardBorder
-                                    ),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-
-                                // Action chips row
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (selectedCustomer != null && customerPastBalancePaise > 0 && isManualBalanceOverridden) {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = Color(0xFFFAF6E5),
-                                            border = androidx.compose.foundation.BorderStroke(1.dp, BillProTheme.colors.accent),
-                                            modifier = Modifier.clickable {
-                                                manualPreviousBalanceText = if (customerPastBalancePaise % 100 == 0L) (customerPastBalancePaise / 100).toString() else String.format(Locale.ENGLISH, "%.2f", customerPastBalancePaise / 100.0)
-                                                isManualBalanceOverridden = false
-                                                includePreviousBalance = true
-                                            }
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(12.dp), tint = Color(0xFF191919))
-                                                Text("Reset to System (₹" + String.format(Locale.ENGLISH, "%,.2f", customerPastBalancePaise / 100.0) + ")", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF191919))
-                                            }
-                                        }
-                                    }
-
-                                    if (appliedPreviousBalancePaise > 0) {
-                                        Text(
-                                            text = "Applying +₹" + String.format(Locale.ENGLISH, "%,.2f", appliedPreviousBalancePaise / 100.0) + " to bill",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color(0xFFE99A28)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 5. Discount & Notes
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color.White,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text("DISCOUNT & BILL NOTES", color = BillProTheme.colors.secondaryText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    OutlinedTextField(
-                                        value = discountText,
-                                        onValueChange = { discountText = it },
-                                        label = { Text("Discount (₹)") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        modifier = Modifier.weight(1f),
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-
-                                    OutlinedTextField(
-                                        value = notes,
-                                        onValueChange = { notes = it },
-                                        label = { Text("Notes (Optional)") },
-                                        modifier = Modifier.weight(1f),
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // 6. Summary Breakdown
-                    item {
-                        Surface(
-                            color = Color.White,
-                            shape = RoundedCornerShape(14.dp),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("FINANCIAL BREAKDOWN", color = BillProTheme.colors.secondaryText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Items Subtotal:", color = BillProTheme.colors.secondaryText, fontSize = 12.sp)
-                                    Text("₹" + String.format(Locale.ENGLISH, "%,.2f", subtotalPaise / 100.0), color = BillProTheme.colors.primaryText, fontSize = 12.sp)
-                                }
-
-                                if (discountPaise > 0) {
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("Discount:", color = BillProTheme.colors.secondaryText, fontSize = 12.sp)
-                                        Text("- ₹" + String.format(Locale.ENGLISH, "%,.2f", discountPaise / 100.0), color = Color(0xFF24A36A), fontSize = 12.sp)
-                                    }
-                                }
-
-                                if (appliedPreviousBalancePaise > 0) {
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("Previous Balance:", color = Color(0xFFE99A28), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                        Text("+ ₹" + String.format(Locale.ENGLISH, "%,.2f", appliedPreviousBalancePaise / 100.0), color = Color(0xFFE99A28), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                }
-
-                                HorizontalDivider(color = Color(0xFFEBE8E0))
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("NET PAYABLE:", color = BillProTheme.colors.primaryText, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                                    Text(
-                                        "₹" + String.format(Locale.ENGLISH, "%,.2f", totalAmountPaise / 100.0),
-                                        color = BillProTheme.colors.primaryText,
-                                        fontSize = 18.sp,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // 7. Payment Mode & Collection
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color.White,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEBE8E0)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("PAYMENT COLLECTION", color = BillProTheme.colors.secondaryText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(
-                                        value = paidAmountText,
-                                        onValueChange = { paidAmountText = it },
-                                        label = { Text("Amount Paid (₹)") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        modifier = Modifier.weight(1f),
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-
-                                    Column(modifier = Modifier.weight(1.2f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text("Mode:", color = Color(0xFF777777), fontSize = 10.sp)
-                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            listOf("Cash", "UPI", "Credit").forEach { mode ->
-                                                FilterChip(
-                                                    selected = paymentMode == mode,
-                                                    onClick = { paymentMode = mode },
-                                                    label = { Text(mode, fontSize = 10.sp) }
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    item {
-                        Spacer(Modifier.height(8.dp))
-                    }
-                }
-            }
-        }
+            confirmButton = {
+                TextButton(onClick = { isCatalogDialogOpen = false }) { Text("Close") }
+            },
+            shape = RoundedCornerShape(16.dp)
+        )
     }
 }
 
