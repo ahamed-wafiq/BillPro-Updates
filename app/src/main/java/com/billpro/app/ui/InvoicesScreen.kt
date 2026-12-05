@@ -1160,41 +1160,6 @@ private fun CreateInvoiceView(
                                 }
                             }
                         }
-
-                        DropdownMenu(
-                            expanded = isCustomerDropdownOpen && selectedCustomer == null,
-                            onDismissRequest = { isCustomerDropdownOpen = false },
-                            modifier = Modifier.widthIn(min = 240.dp, max = 340.dp)
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Walk-in / Cash", fontWeight = FontWeight.Bold, fontSize = 13.sp) },
-                                leadingIcon = { Icon(Icons.Default.PersonOutline, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                                onClick = {
-                                    hasUserChangedCustomerInEdit = true
-                                    selectedCustomerId = null
-                                    customerSearchQuery = ""
-                                    isCustomerDropdownOpen = false
-                                }
-                            )
-                            filteredCustomers.forEach { cust ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text(cust.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                            if (cust.phone.isNotBlank()) {
-                                                Text(cust.phone, fontSize = 11.sp, color = Color(0xFF666666))
-                                            }
-                                        }
-                                    },
-                                    onClick = {
-                                        hasUserChangedCustomerInEdit = true
-                                        selectedCustomerId = cust.id
-                                        customerSearchQuery = ""
-                                        isCustomerDropdownOpen = false
-                                    }
-                                )
-                            }
-                        }
                     }
 
                     // Date selector on right (e.g. 03-Dec-26)
@@ -1237,6 +1202,67 @@ private fun CreateInvoiceView(
                                 text = { Text("Yesterday") },
                                 onClick = { billDateOption = "YESTERDAY"; isDateMenuOpen = false }
                             )
+                        }
+                    }
+                }
+
+                // Non-focus-stealing inline Customer Suggestions (keeps soft keyboard open while typing)
+                if (isCustomerDropdownOpen && selectedCustomer == null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFFFAF8F0),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, primaryYellow),
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        hasUserChangedCustomerInEdit = true
+                                        selectedCustomerId = null
+                                        customerSearchQuery = ""
+                                        isCustomerDropdownOpen = false
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Icon(Icons.Default.PersonOutline, contentDescription = null, modifier = Modifier.size(16.dp), tint = accentAmber)
+                                    Text("Walk-in / Cash", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF191919))
+                                }
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Hide suggestions",
+                                    tint = Color(0xFF777777),
+                                    modifier = Modifier.size(16.dp).clickable { isCustomerDropdownOpen = false }
+                                )
+                            }
+                            filteredCustomers.take(5).forEach { cust ->
+                                HorizontalDivider(color = Color(0xFFEBE8E0))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            hasUserChangedCustomerInEdit = true
+                                            selectedCustomerId = cust.id
+                                            customerSearchQuery = ""
+                                            isCustomerDropdownOpen = false
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(cust.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFF191919))
+                                    if (cust.phone.isNotBlank()) {
+                                        Text(cust.phone, fontSize = 11.sp, color = Color(0xFF666666))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1323,21 +1349,37 @@ private fun CreateInvoiceView(
                             }
                         }
 
-                        DropdownMenu(
-                            expanded = isProductDropdownOpen && filteredProducts.isNotEmpty(),
-                            onDismissRequest = { isProductDropdownOpen = false },
-                            modifier = Modifier.widthIn(min = 260.dp, max = 360.dp)
-                        ) {
-                            filteredProducts.forEach { prod ->
-                                DropdownMenuItem(
-                                    text = {
+                        // Non-focus-stealing inline Product Suggestions (keeps soft keyboard open while typing)
+                        if (isProductDropdownOpen && filteredProducts.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFFFAF8F0),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, primaryYellow),
+                                shadowElevation = 2.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 24.dp, top = 4.dp)
+                            ) {
+                                Column {
+                                    filteredProducts.take(5).forEachIndexed { idx, prod ->
+                                        if (idx > 0) HorizontalDivider(color = Color(0xFFEBE8E0))
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    draftProduct = prod
+                                                    draftDescription = prod.name
+                                                    draftUnit = prod.unit.ifBlank { "pcs" }
+                                                    draftRateText = if (prod.salePricePaise % 100L == 0L) (prod.salePricePaise / 100L).toString() else String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0)
+                                                    if (draftQtyText.isBlank()) draftQtyText = "1"
+                                                    isProductDropdownOpen = false
+                                                }
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text(prod.name, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                                Text(prod.name, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF191919))
                                                 val stockTxt = if (prod.stockQuantity % 1.0 == 0.0) prod.stockQuantity.toInt().toString() else "%.2f".format(Locale.ENGLISH, prod.stockQuantity)
                                                 Text("Stock: $stockTxt ${prod.unit}", fontSize = 11.sp, color = Color(0xFF666666))
                                             }
@@ -1348,16 +1390,8 @@ private fun CreateInvoiceView(
                                                 color = accentAmber
                                             )
                                         }
-                                    },
-                                    onClick = {
-                                        draftProduct = prod
-                                        draftDescription = prod.name
-                                        draftUnit = prod.unit.ifBlank { "pcs" }
-                                        draftRateText = if (prod.salePricePaise % 100L == 0L) (prod.salePricePaise / 100L).toString() else String.format(Locale.ENGLISH, "%.2f", prod.salePricePaise / 100.0)
-                                        if (draftQtyText.isBlank()) draftQtyText = "1"
-                                        isProductDropdownOpen = false
                                     }
-                                )
+                                }
                             }
                         }
                     }
